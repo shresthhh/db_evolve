@@ -19,9 +19,11 @@ class Harness:
 
     # --- plumbing ------------------------------------------------------------
     def session(self, target, dataset: str) -> Session:
-        """`target` is a commit sha, or a (binary, db) pair for an uncommitted working-tree build."""
+        """`target` is a commit sha, or a (binary, db) pair for an uncommitted working-tree build;
+        `db` is a file, or a function from dataset name to file (scale-factor mode times several)."""
         if isinstance(target, tuple):
             binary, db = target
+            db = db(dataset) if callable(db) else db
         else:
             binary = self.engine.binary(target)
             db = data.ensure_db(self.cfg, self.wl, binary, target, dataset)

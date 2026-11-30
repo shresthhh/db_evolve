@@ -179,9 +179,9 @@ class Loop:
         ranked = sorted(tt.items(), key=lambda kv: -kv[1])
         lines += [f"| {t} | {1000 * s:.1f} | {100 * s / total:.1f}% |" for t, s in ranked]
         lines += ["", "## Plans with operator timings (slowest templates)", ""]
-        with self.h.session(best, "main") as s:
-            for t, _ in ranked[:4]:
-                inst = next(i for i in train if i.item == t)
+        for t, _ in ranked[:4]:
+            inst = next(i for i in train if i.item == t)
+            with self.h.session(best, inst.dataset or "main") as s:   # the item's own scale factor
                 lines += [f"### {inst.id}", "", "```sql", inst.sql, "```", "", "```", explain_analyze(s, inst.sql), "```", ""]
         text = "\n".join(lines)
         (self.run.dir / "profile.md").write_text(text)

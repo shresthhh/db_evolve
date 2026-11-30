@@ -3,7 +3,7 @@
 A candidate must give the baseline's answers on every query of the foreign workload, raise no
 errors, and make no query much slower than the current best (more than `max_slowdown` times and
 by more than `abs_slack_ms`). Agents only ever see counts. This catches what the main workload
-cannot show: a joint48 change broke TPC-DS q83 (a join of 32- and 64-bit keys) and another made
+cannot show: a joint48 change broke TPC-DS q83 (a filtered join on DATE keys) and another made
 q78 3x slower, though both passed every TPC-H check.
 
 Config (in the evolving workload's config):

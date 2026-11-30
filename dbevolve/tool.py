@@ -4,7 +4,7 @@
     dbe-tool build                    incremental build of the working tree
     dbe-tool bench [template ...]     verify + time visible queries: working tree vs current best
     dbe-tool profile <instance>       EXPLAIN ANALYZE on the working-tree build
-    dbe-tool sql "<statement>"        run one statement (read-only) on the working-tree build
+    dbe-tool sql [@sf30] "<statement>"  run one statement (read-only); @sfN picks the data size
     dbe-tool queries                  list visible query instances
 """
 from __future__ import annotations
@@ -127,7 +127,9 @@ def main(argv=None) -> int:
     h = Harness(cfg, engine, wl)
     binary = cfg.builds / slot.name / "duckdb"
     best = engine.best_sha()
-    best_db = data.ensure_db(cfg, wl, engine.binary(best), best, "main")
+
+    def best_db(dataset="main"):
+        return data.ensure_db(cfg, wl, engine.binary(best), best, dataset)
 
     if cmd == "queries":
         for inst in h.instances("train"):
@@ -164,15 +166,22 @@ def main(argv=None) -> int:
         if inst is None:
             print("usage: dbe-tool profile <instance>   (see `dbe-tool queries`)")
             return 1
-        with Session(binary, best_db, cfg["bench"]["threads"]) as s:
+        with Session(binary, best_db(inst.dataset or "main"), cfg["bench"]["threads"]) as s:
             print(explain_analyze(s, inst.sql, limit=20000))
         return 0
 
     if cmd == "sql":
+        dataset = "main"
+        if args and args[0].startswith("@"):   # scale-factor mode: which size to run on
+            dataset = wl.label_dataset.get(args[0][1:])
+            if dataset is None:
+                print(f"unknown size {args[0]}; known: {', '.join('@' + k for k in wl.label_dataset)}")
+                return 1
+            args = args[1:]
         if not args:
-            print('usage: dbe-tool sql "<statement>"')
+            print('usage: dbe-tool sql [@sf30] "<statement>"')
             return 1
-        with Session(binary, best_db, cfg["bench"]["threads"], timeout=120) as s:
+        with Session(binary, best_db(dataset), cfg["bench"]["threads"], timeout=120) as s:
             try:
                 for stmt in [x for x in " ".join(args).split(";") if x.strip()]:
                     elapsed, out = s.run(stmt)
