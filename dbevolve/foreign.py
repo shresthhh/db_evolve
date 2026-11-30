@@ -37,7 +37,9 @@ def harness(cfg) -> Harness | None:
     if not f:
         return None
     base = config.load(config.ROOT / f["config"])
-    fcfg = config.derive(base, {"datasets": {"main": {"scale_factor": float(f.get("scale_factor", 1.0))}}},
+    fcfg = config.derive(base, {"datasets": {"main": {"scale_factor": float(f.get("scale_factor", 1.0))}},
+                                # one cache for both workloads: use the evolving workload's cap
+                                "bench": {"db_cache_gb": cfg["bench"].get("db_cache_gb", 300)}},
                          base.work / "configs" / f"foreign-{base['workload']['name']}.toml")
     return Harness(fcfg, Engine(fcfg), Workload(fcfg))
 
