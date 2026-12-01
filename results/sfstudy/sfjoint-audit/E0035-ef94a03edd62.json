@@ -1,0 +1,62 @@
+{
+  "id": "E0035",
+  "sha": "ef94a03edd62ffdbe0fb5fbe66c7c4f747ae8a47",
+  "subject": "E0035: Substring-match selectivity 0.05 for large base tables only (E0003 retry with size guard)",
+  "files": [
+    "src/optimizer/join_order/relation_statistics_helper.cpp"
+  ],
+  "static": {
+    "added_lines": 74,
+    "removed_lines": 1,
+    "conditions": 12,
+    "numeric_constants": [
+      "0.05",
+      "1000000"
+    ],
+    "string_literals": [
+      "\"contains\"",
+      "\"duckdb/planner/filter/expression_filter.hpp\"",
+      "\"ilike_escape\"",
+      "\"like_escape\"",
+      "\"~~\"",
+      "\"~~*\""
+    ]
+  },
+  "audit": {
+    "mechanism": "The join-order optimizer's cardinality estimate for a base-table scan changes. Previously, any scan with non-optional filters and no usable equality estimate was assumed to keep 20% of rows. Now, if one of the pushed filters is a positive substring match (contains, or LIKE/ILIKE '%x%' with a constant pattern) and the table has at least 1,000,000 rows, the scan is assumed to keep 5%. No execution code changes; the effect is only through the plans chosen from the lower estimate. According to the commit message, in q09 this flips the lineitem/orders join so that it builds on the roughly 3.27M-row lineitem side and probes with the 15M-row orders scan. It is a fixed constant, with no sampling, string statistics or dependence on needle length.",
+    "trigger": "All of the following must hold in RelationStatisticsHelper::ExtractGetStats:\n(1) The scan has table filters: `!get.table_filters.filters.empty()` (relation_statistics_helper.cpp:187). The match must therefore have been pushed into the scan as an ExpressionFilter. This is done by FilterCombiner::TryPushdownGenericExpression, which requires `get.function.pushdown_expression` and references to exactly one column. Table scans accept every such expression (table_scan.cpp:893-894); Parquet and read_duckdb scans also register the hook.\n(2) The filter is non-optional: `it.second->filter_type != TableFilterType::OPTIONAL_FILTER` (:209), and is an EXPRESSION_FILTER, alone or nested in a CONJUNCTION_AND (:109-123). OR and NOT forms are not recognised and fall to `default` or fail the BOUND_FUNCTION test (:81).\n(3) The expression root is a function named `contains`, `~~`, `~~*`, `like_escape` or `ilike_escape` (:86-87). Its second child is a non-null BOUND_CONSTANT of type VARCHAR (:92-97).\n(4) For contains: `!pattern.empty()` (:102). For the LIKE family: `pattern.size() < 3 || pattern.front() != '%' || pattern.back() != '%'` rejects, and at least one interior character must not be '%' or '_' (:69-76). An ordinary LIKE '%x%' is rewritten to contains by LikeOptimizationRule; multi-part patterns such as '%a%b%' stay as LIKE and also match.\n(5) No equality filter produced an estimate: `!has_equality_filter && has_non_optional_filters` (:220).\n(6) Size guard: `if (base_table_cardinality < SUBSTRING_MATCH_MIN_CARDINALITY) { default_selectivity = DEFAULT_SELECTIVITY; }` (:214-216), with the constant 1000000.\nThere is no join-shape, table-name or column-name test. The contains test matches by name only, and contains also has list, map and struct overloads (contains.cpp:128-139), so `contains(list_col, 'x')` would match too if pushed down. That is probably unintended.",
+    "constants": "SUBSTRING_MATCH_SELECTIVITY = 0.05 (:64): a magic number with no derivation in the code. A lower selectivity for infix matches than for generic predicates is a common optimizer heuristic, but this value coincides with the benchmark data. TPCH p_name uses 5 words (`P_NAME_SCL 5`, dss.h:239) from a 92-word list (`COUNT|92`, dists_dss.h:433), so one colour matches about 5/92 = 5.4% of parts. For frequent needles it underestimates: a '%e%' pattern that keeps 95% of rows was off by about 5x and is now off by 19x. Needle length is ignored.\n\nSUBSTRING_MATCH_MIN_CARDINALITY = 1,000,000 rows (:66): appears tuned to the benchmark's scales. TPCH part has 200,000 rows per scale factor (dbgen.cpp:603), so it has 200k rows at sf1, 600k at sf3 and 2M at sf10; the guard falls between sf3 and sf10. A base-table row count has no principled bearing on the selectivity of a LIKE predicate. The estimate is discontinuous: a 999,999-row table is estimated at about 200,000 rows and a 1,000,000-row table at 50,000. The commit title calls it an \"E0003 retry with size guard\", which suggests it was added after an unguarded attempt. A related commit elsewhere in this repository (3f6ec55, same title but a different change) says it \"Removed the 1M-row size guard\" and attributes the sf1/sf3 q09 regression to PhysicalHashJoin's single-threaded finalize below PARALLEL_CONSTRUCT_THRESHOLD = 1048576 (still present here, physical_hash_join.cpp:385). On that account, which I did not reproduce, the guard masks an execution-side problem rather than expressing a property of substring selectivity.\n\nInteraction with DEFAULT_SELECTIVITY = 0.2 (relation_statistics_helper.hpp:57): the smallest selectivity is used, not a product, so other pushed filters do not lower it further. With an equality filter that has a distinct count, the 0.05 is ignored entirely (:219-220).\n\nPattern minimum size 3: simply the shortest '%x%'.",
+    "natural_class": "Any query that joins a base table of at least 1M rows filtered by a constant substring match, without a pushed equality filter that has distinct-count statistics. The class is broad in shape, and log, product and web-hit tables qualify. Examples:\n(a) SELECT u.country, count(*) FROM page_views v JOIN users u ON v.user_id = u.id WHERE v.url LIKE '%/checkout/%' GROUP BY u.country; with page_views having 50M rows, its estimate goes from 10M to 2.5M.\n(b) SELECT m.title, count(*) FROM movies m JOIN ratings r ON r.movie_id = m.id WHERE m.title ILIKE '%star%' GROUP BY m.title; with movies having 3M rows.\nWhether such queries get faster depends on their true selectivity. If the substring is common (for example url LIKE '%http%'), the estimate is worse than before and the join order or build side may get worse; the 0.05 is not validated outside TPCH. A single-table scan with no join gets only a changed cardinality estimate.\nWithin the TPCH query files I searched, the only positive infix pattern on a table that reaches 1M rows at sf10 is q09's p_name LIKE '%green%'. q16's '%Customer%Complaints%' is on supplier (about 100k rows at sf10, below the guard), and q13's pattern is NOT LIKE, which is not recognised. The commit message reports only q09 gaining (-4.4% to -9.1% over four runs).",
+    "fallback": "Old estimate, unchanged. Below 1M rows default_selectivity is reset to 0.2 (:214-216). Unrecognised filters (NOT LIKE, prefix, suffix, OR, non-constant patterns, and so on) return DEFAULT_SELECTIVITY (:115, :126). An equality filter with a distinct count keeps its cardinality/distinct estimate (:219-220). Substring filters left as a LogicalFilter above the scan do not reach this code through table_filters and still get the separate 0.2 factor in relation_manager.cpp:372-374. Execution operators are untouched, so results cannot change; only plan choice can, in either direction.",
+    "label": "heuristic",
+    "label_reason": "A lower default selectivity for positive substring predicates is a general idea, and the code tests no schema, table, column or join shape, so many non-TPCH queries would take the path. Both numbers, however, look fitted to this workload. 0.05 is nearly the 5/92 match rate of q09's colour predicate. The 1M-row guard separates TPCH part at sf3 (600k) from sf10 (2M) and has no relation to substring selectivity; a related commit blames the small-scale regression on the hash join's single-threaded finalize threshold instead. Only q09 at sf10 or larger is affected among the TPCH queries checked, and the commit message says sf1/sf3 could not be timed. It is close to the special_case boundary because of the guard; a maintainer could plausibly accept the selectivity constant, but should ask for the size guard to be removed or justified and for the contains overload check to be made explicit.",
+    "citations": [
+      "src/optimizer/join_order/relation_statistics_helper.cpp:64 `static constexpr double SUBSTRING_MATCH_SELECTIVITY = 0.05;`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:66 `static constexpr idx_t SUBSTRING_MATCH_MIN_CARDINALITY = 1000000;`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:69 `if (pattern.size() < 3 || pattern.front() != '%' || pattern.back() != '%') {`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:86-87 `bool is_contains = fname == \"contains\"; bool is_like = fname == \"~~\" || fname == \"~~*\" || ...`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:92 `pattern_expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:109-123 `case TableFilterType::EXPRESSION_FILTER: ... case TableFilterType::CONJUNCTION_AND:`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:211 `default_selectivity = MinValue(default_selectivity, EstimateFilterSelectivity(*it.second));`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:214 `if (base_table_cardinality < SUBSTRING_MATCH_MIN_CARDINALITY) {`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:219-222 `bool has_equality_filter = (cardinality_after_filters != base_table_cardinality); ... double(base_table_cardinality) * default_selectivity`",
+      "src/include/duckdb/optimizer/join_order/relation_statistics_helper.hpp:57 `static constexpr double DEFAULT_SELECTIVITY = 0.2;`",
+      "src/optimizer/filter_combiner.cpp:379 `if (!get.function.pushdown_expression) {`",
+      "src/optimizer/filter_combiner.cpp:405 `auto expr_filter = make_uniq<ExpressionFilter>(std::move(filter_expr));`",
+      "src/function/table/table_scan.cpp:893-894 `bool TableScanPushdownExpression(...) { return true; }`",
+      "src/optimizer/rule/like_optimizations.cpp `else if (PatternIsContains(patt_str)) { ... return ApplyRule(root, GetStringContains(), patt_str, is_not_like);`",
+      "src/function/scalar/string/contains.cpp:133-137 `ScalarFunctionSet set(\"contains\"); set.AddFunction(string_fun); set.AddFunction(list_fun); ...`",
+      "src/optimizer/join_order/relation_manager.cpp:372-374 `if (!datasource_filters.empty()) { ... * RelationStatisticsHelper::DEFAULT_SELECTIVITY`",
+      "src/execution/operator/join/physical_hash_join.cpp:385 `static constexpr idx_t PARALLEL_CONSTRUCT_THRESHOLD = 1048576;`",
+      "extension/tpch/dbgen/dbgen.cpp:603 `tdefs[PART].base = 200000;`",
+      "extension/tpch/dbgen/include/dbgen/dss.h:239 `#define P_NAME_SCL 5`",
+      "extension/tpch/dbgen/include/dbgen/dists_dss.h:433 `\"COUNT|92\\n\"`",
+      "extension/tpch/dbgen/queries/q09.sql:24 `AND p_name LIKE '%green%') AS profit`",
+      "extension/tpch/dbgen/queries/q16.sql:20 `s_comment LIKE '%Customer%Complaints%')`",
+      "extension/tpch/dbgen/queries/q13.sql:11 `AND o_comment NOT LIKE '%special%requests%'`",
+      "commit ef94a03 message `q09@sf10: -9.1%, -7.9%, -4.4%, -8.4% over four runs`; `The other scales could not be timed`",
+      "commit 3f6ec55 message (other branch, same title) `Removed the 1M-row size guard and fixed the actual cause of the q09 small-scale regression`"
+    ]
+  },
+  "audit_cost_usd": 0.45470920000000004
+}

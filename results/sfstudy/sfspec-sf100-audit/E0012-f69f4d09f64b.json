@@ -1,0 +1,60 @@
+{
+  "id": "E0012",
+  "sha": "f69f4d09f64b18a65e8b88b9c6cde74d41e2151a",
+  "subject": "E0012: Group-key dictionary ids: intern wide dimension group keys on the join build side for DISTINCT aggregates",
+  "files": [
+    "src/function/scalar/group_key_dictionary_functions.cpp",
+    "src/include/duckdb/function/scalar/group_key_dictionary_functions.hpp",
+    "src/include/duckdb/optimizer/group_key_dictionary.hpp",
+    "src/optimizer/group_key_dictionary.cpp"
+  ],
+  "static": {
+    "added_lines": 115,
+    "removed_lines": 0,
+    "conditions": 18,
+    "numeric_constants": [
+      "2.0",
+      "6.0"
+    ],
+    "string_literals": [
+      "\"duckdb/planner/operator/logical_get.hpp\"",
+      "\"duckdb/storage/buffer_manager.hpp\"",
+      "\"duckdb/storage/statistics/string_stats.hpp\""
+    ]
+  },
+  "accepted_gain": 1.0375299689678186,
+  "accepted_faster": {
+    "q16@sf100": 1.54
+  },
+  "audit": {
+    "mechanism": "A new logical optimizer pass (GroupKeyDictionaryOptimizer) handles a GROUP BY whose aggregates are all DISTINCT and whose group columns all come from the build (right) side of an inner equi-join. It adds a projection above the build side that interns the group-key tuple into a shared runtime dictionary and emits a UINTEGER id. The aggregate (including its internal per-group distinct hash tables) then groups on that 4-byte id, and a projection above the aggregate decodes the id back into the original column values, only for the final groups. This is classic dictionary encoding / late materialisation of wide group keys, done on the side of the join with few rows rather than on every joined probe row. This commit adds only a memory guard: an upper bound on dictionary size taken from table max-cardinality and the max string length in the statistics, capped at 1/8 of the buffer-manager memory limit. The rewrite itself came in the previous commit.",
+    "trigger": "The pass runs in optimizer.cpp:264 and visits every LOGICAL_AGGREGATE_AND_GROUP_BY that is not the plan root. It is skipped under LOGICAL_PREPARE (group_key_dictionary.cpp:35 \"do not apply this to a plan that is kept around\"). Conditions:\n(1) Aggregate shape, CanRewriteAggregate (group_key_dictionary.cpp:59-94): there is at least one group and one aggregate, with no more than MAX_KEYS=64 groups, no grouping functions, and at most one grouping set that covers all groups. Every group is a plain BOUND_COLUMN_REF whose type is VARCHAR without collation, an integer type or DATE, of at most 8 bytes (group_key_dictionary_functions.cpp:422-430). It requires \"!has_string || width < GROUP_KEY_DICTIONARY_MIN_WIDTH\" to be false: at least one VARCHAR and a summed physical width >= 24 bytes (line 75). Every aggregate must be DISTINCT, with no FILTER or ORDER BY, not volatile, not order-dependent, not referencing a group column, and with fixed-size argument types (lines 83-91).\n(2) Plan path, FindJoin (lines 190-246): walking down from the aggregate, only FILTERs (passed through) and COMPARISON_JOINs may appear, and none of them may reference a group column. MARK/SEMI/ANTI joins pass through to the left child. A join must have \"join.predicate || !join.duplicate_eliminated_columns.empty() || !join.HasEquality\" false, and its type must be INNER. The build child children[1] must produce all group bindings; otherwise the walk continues down the probe side.\n(3) Cardinality ratio: \"build_cardinality > probe_cardinality / GROUP_KEY_DICTIONARY_MIN_RATIO\" is a reject, so the estimated probe side must be >= 4x the build side (line 232).\n(4) Memory guard, new in this diff (TryGetMaxMemory lines 129-182): each group column is traced through renaming projections to a LogicalGet that has a cardinality function, no children and a known max_cardinality. Max tuples is the product over distinct tables of (max_cardinality+1). Every VARCHAR needs StringStats::HasMaxStringLength, so tables with transaction-local data are excluded. Bytes per tuple = 2*(8 + 8 per non-string, or 16 + maxlen if maxlen > 12, per string) + 6*sizeof(Slot) (functions.cpp:432-447). The rewrite is rejected if \"total_max_memory + max_memory > GetMaxMemory() / 8\" (line 240-241).",
+    "constants": "GROUP_KEY_DICTIONARY_MIN_WIDTH = 24 (group_key_dictionary.cpp:23). string_t is 16 bytes, so one VARCHAR group alone (16) does not qualify. It takes a VARCHAR plus any 4/8-byte int, or two VARCHARs. That is a principled reading of \"the id (4 bytes) must save enough\", but the value is a hand-picked cut. Just below it (one VARCHAR group plus nothing else) the old path runs. TPC-H q16 groups on p_brand, p_type, p_size = 16+16+4 = 36, comfortably above it, so the constant is not obviously tuned to the edge.\nGROUP_KEY_DICTIONARY_MIN_RATIO = 4 (line 25) uses the optimizer's estimated cardinalities. It is a hand-chosen cost cut-off: below a 4x probe/build ratio the per-build-row encode cost is assumed not to pay off. It is not derived from measurement in the code. q16 (partsupp vs filtered part) is far above 4x.\nMAX_KEYS = 64 (functions.hpp:23) is an implementation limit.\nGetMaxMemory()/8 (line 240) is a conservative safety fraction, since the dictionary cannot spill. The author reports it declines q16 above roughly sf300 on a 100 GiB machine, because the bound (rows x max string length) is loose. Outside it the old path runs.\nFactors 2 and 6 in MaxMemoryPerTuple (functions.cpp:445-447) come from the data-structure growth policy (arena doubling, load factor >= 1/4 with the old table alive during a resize), not from the workload.\nThe +1 per table is for outer-join NULLs.",
+    "natural_class": "Any star-join query that counts or sums DISTINCT fact-table values per wide dimension attribute(s). The fact table is the probe side, and the group keys include at least one string plus another column, all from one dimension (or a join subtree on the build side). Examples, not from TPC-H:\nSELECT c.category_name, c.department, count(DISTINCT o.customer_id) FROM orders o JOIN products c ON o.product_id = c.id WHERE o.ts >= DATE '2024-01-01' GROUP BY c.category_name, c.department;\nSELECT s.store_name, s.city, s.store_id, count(DISTINCT t.card_hash) FROM transactions t JOIN stores s ON t.store_id = s.store_id GROUP BY ALL;\nIt does not fire for: mixed DISTINCT and non-DISTINCT aggregates (e.g. count(DISTINCT x), sum(y)), which is very common in practice; group expressions that are not plain column refs; a single VARCHAR group; group keys coming from the probe side; LEFT/RIGHT/FULL joins on the path; prepared statements; or a root-level aggregate. In TPC-H only q16 matches. The all-DISTINCT requirement is the narrowest part of the condition, but it is a semantic class, not a schema match.",
+    "fallback": "If any check fails, FindJoin returns nullptr and TryRewrite returns before touching the plan (group_key_dictionary.cpp:252-255). The original aggregate, join and projection maps are unchanged and the old hash-aggregate-with-distinct path runs. The memory guard added in this diff only adds more ways to fall back. When the pass does fire, it sets SetAlwaysRequireRebind (line 257), so cached plans are re-optimised.",
+    "label": "heuristic",
+    "label_reason": "The technique is general and well known: dictionary-encode wide group keys on the small side of a join and decode them late. The conditions are semantic (all-DISTINCT aggregates, groups from the inner-join build side, a string key, width >= 24), not schema-specific, and the new memory bound is principled: it uses stats-based max cardinality and max string length, not estimates. However, it is gated by hand-picked constants (min width 24, probe/build ratio 4 on estimated cardinalities, memory/8). Its trigger is fairly narrow: only all-DISTINCT aggregates, plain column-ref groups, only INNER/SEMI/ANTI/MARK joins and filters on the path. Within TPC-H it fires only for q16. That is narrow but natural, and plausibly upstreamable with tuned constants, so it is not a q16 branch in disguise.",
+    "citations": [
+      "src/optimizer/group_key_dictionary.cpp:23 \"GROUP_KEY_DICTIONARY_MIN_WIDTH = 24\"",
+      "src/optimizer/group_key_dictionary.cpp:25 \"GROUP_KEY_DICTIONARY_MIN_RATIO = 4\"",
+      "src/optimizer/group_key_dictionary.cpp:35 \"if (op->type == LogicalOperatorType::LOGICAL_PREPARE)\"",
+      "src/optimizer/group_key_dictionary.cpp:42 \"LOGICAL_AGGREGATE_AND_GROUP_BY && op.get() != &root\"",
+      "src/optimizer/group_key_dictionary.cpp:60 \"aggr.groups.size() > GroupKeyDictionary::MAX_KEYS || !aggr.grouping_functions.empty()\"",
+      "src/optimizer/group_key_dictionary.cpp:75 \"if (!has_string || width < GROUP_KEY_DICTIONARY_MIN_WIDTH)\"",
+      "src/optimizer/group_key_dictionary.cpp:83 \"if (!bound_aggr.IsDistinct() || bound_aggr.filter || bound_aggr.order_bys\"",
+      "src/optimizer/group_key_dictionary.cpp:153 \"// one more: columns can also be NULL because of an outer join\"",
+      "src/optimizer/group_key_dictionary.cpp:170 \"!StringStats::HasMaxStringLength(*stats)\"",
+      "src/optimizer/group_key_dictionary.cpp:213 \"if (join.predicate || !join.duplicate_eliminated_columns.empty() || !join.HasEquality(range_count))\"",
+      "src/optimizer/group_key_dictionary.cpp:216 \"case JoinType::INNER:\"",
+      "src/optimizer/group_key_dictionary.cpp:225 \"if (!ProducesAll(*join.children[1], group_bindings))\"",
+      "src/optimizer/group_key_dictionary.cpp:232 \"if (build_cardinality > probe_cardinality / GROUP_KEY_DICTIONARY_MIN_RATIO)\"",
+      "src/optimizer/group_key_dictionary.cpp:240 \"GetMaxMemory() / 8\"",
+      "src/optimizer/group_key_dictionary.cpp:257 \"optimizer.binder.SetAlwaysRequireRebind();\"",
+      "src/function/scalar/group_key_dictionary_functions.cpp:424 \"return StringType::GetCollation(type).empty();\"",
+      "src/function/scalar/group_key_dictionary_functions.cpp:447 \"return 2.0 * static_cast<double>(tuple_size) + 6.0 * sizeof(RowDictionary::Slot);\"",
+      "src/include/duckdb/function/scalar/group_key_dictionary_functions.hpp:23 \"MAX_KEYS = 64\"",
+      "src/optimizer/optimizer.cpp:264 \"GroupKeyDictionaryOptimizer group_key_dictionary(*this);\""
+    ]
+  },
+  "audit_cost_usd": 0.248063
+}

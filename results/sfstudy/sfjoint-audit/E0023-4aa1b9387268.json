@@ -1,0 +1,72 @@
+{
+  "id": "E0023",
+  "sha": "4aa1b9387268b90dfca45b19b22688f7e0b848fb",
+  "subject": "E0023: Run-collapsed hash-agg group lookup with sampled detection (E0022 retry)",
+  "files": [
+    "src/execution/aggregate_hashtable.cpp",
+    "src/include/duckdb/execution/aggregate_hashtable.hpp"
+  ],
+  "static": {
+    "added_lines": 188,
+    "removed_lines": 2,
+    "conditions": 30,
+    "numeric_constants": [
+      "256"
+    ],
+    "string_literals": [
+      "\"RunCompareRows - unsupported type\""
+    ]
+  },
+  "accepted_gain": 1.012711414832312,
+  "accepted_faster": {
+    "q05@sf1": 1.07,
+    "q06@sf1": 1.05,
+    "q06@sf3": 1.06,
+    "q18@sf1": 1.19,
+    "q18@sf10": 1.1,
+    "q18@sf30": 1.07,
+    "q19@sf3": 1.06
+  },
+  "audit": {
+    "mechanism": "Before hashing a chunk of GROUP BY keys, the hash-aggregate table now tests whether equal keys sit next to each other, i.e. whether the input is clustered or run-length-like. It compares each row bitwise with its predecessor, first on a 64-row sample and then on the whole chunk. If at least half of the sampled pairs match and runs average 2 or more rows, only the first row of each run is hashed and probed or inserted. Each run head's group address is then copied to all rows of its run. The aggregate update is unchanged and still scatters per row. Only the hash, probe and key-compare work is saved.\n\nThe diff touches only the hash-aggregate sink; it changes no planner, statistics or storage code.",
+    "trigger": "The code is reached from `GroupedAggregateHashTable::AddChunk` through `TryAddCompressedGroups`. It runs only when the chunk is not all-constant and is not a single non-STRUCT DICTIONARY column. `return TryAddRunGroups(groups, payload, filter);` replaces `return optional_idx()`. Callers are the radix hash-aggregate sink, the pre-existing recursive-CTE distinct call and, via the `AggregateType` overload, whichever others use AddChunk. `Combine`, as the code stands, is not changed by the diff.\n\nThere is no test on table, column, aggregate function, plan shape, cardinality or statistics. Per chunk, all of these must hold:\n1. `count < SAMPLE_SIZE || count > STANDARD_VECTOR_SIZE || groups.ColumnCount() == 0` is false, so the chunk has 64 rows up to one full vector.\n2. `dict_state.run_skip > 0` is false, so detection is not in back-off.\n3. No group column satisfies `vec.GetVectorType() != VectorType::FLAT_VECTOR || RunCompareWidth(vec) == 0 || !FlatVector::Validity(vec).CheckAllValid(count)`. All columns must be flat, fixed-width (BOOL, INT8..INT128, UINT8..UINT128, FLOAT, DOUBLE, INTERVAL by physical type) and free of NULLs in this chunk. One VARCHAR, constant-vector or dictionary-vector key column disqualifies the chunk.\n4. At least 32 of the 63 adjacent pairs in the first 64 rows are equal: `sample_equal < SAMPLE_MIN_EQUAL` is false.\n5. `head_count * 2 > count` is false, so average run length over the chunk is at least 2.\n\nThe FLAT requirement has a practical effect. `PhysicalFilter` slices its output into dictionary vectors when it drops rows, so keys arriving that way do not qualify even if clustered. I did not trace which join outputs or scan filter paths yield flat vectors.",
+    "constants": "No constant is tied to a TPC-H row count, key range or column. All four are inline literals with no derivation in code or comments. The author reports no sweep over them.\n\n- `SAMPLE_SIZE = 64`: small-prefix sampling heuristic, about 3% of a 2048-row vector if the default vector size is used. It is also the minimum chunk size. Chunks with fewer than 64 rows take the old path, even if perfectly clustered. Because it samples the prefix, a chunk whose first 64 rows have few repeats is missed even if the rest is clustered.\n- `SAMPLE_MIN_EQUAL = 32`: about 51% of the 63 pairs, matching an average run of roughly 2. At 31 equal pairs the chunk takes the old path and counts as a bail-out. This threshold is comfortable for TPC-H lineitem by l_orderkey (average run about 4, so about 75% equal pairs). It does not sit suspiciously close to that value. Data with average runs just under 2 gets nothing.\n- `head_count * 2 > count`: break-even rule of at least 2 rows per run, the same factor as the existing `DICTIONARY_THRESHOLD = 2` in TryAddDictionaryGroups. Just outside it, the full-chunk comparison is wasted and the normal path runs. This rejection does not increment `run_bailouts`, which step 1 has already reset to 0. An input that passes the sample but fails the chunk test therefore pays the full comparison on every such chunk, with no back-off.\n- `MAX_BAILOUTS = 2`, `SKIP_CHUNKS = 256`: adaptive back-off. Two consecutive failed samples disable detection for the next 256 chunks on that hash table (about 524k rows at 2048 per vector). Overhead on unclustered input is therefore about 2 short samples per 258 chunks. The downside is that input turning clustered after an unclustered prefix loses the benefit for up to 256 chunks. 256 is a plausible choice, not derived.\n- Supported byte widths 1/2/4/8/16: set by physical type sizes, not tuned. VARCHAR and nested types return 0 and use the old path. Float keys are compared bitwise, so -0.0/+0.0 split a run but still merge in the hash table.",
+    "natural_class": "Any hash GROUP BY whose fixed-width, non-NULL keys arrive as flat vectors and physically clustered with runs averaging 2 or more. Typical cases are a child/detail table stored in parent order, or append-only logs and time series grouped by a truncated timestamp.\n\nNon-TPC-H examples:\n1. `SELECT session_id, count(*), sum(bytes) FROM web_events GROUP BY session_id;` where events are loaded session by session, session_id is a non-NULL BIGINT, and there are too many sessions for the perfect-hash aggregate.\n2. `SELECT device_id, date_trunc('minute', ts) AS m, avg(temp) FROM readings GROUP BY device_id, m;` with readings stored by device and time. Both keys are fixed-width (INTEGER/BIGINT plus TIMESTAMP), so the multi-column comparison applies.\n\nQueries that do not benefit: VARCHAR keys; randomly ordered keys; keys whose vectors are dictionary-sliced by an upstream operator; nullable keys in chunks that contain a NULL; small dense key domains handled by another aggregate operator.\n\nIn the author's numbers only q18 (inner GROUP BY on clustered l_orderkey, by inference from the schema) clearly moved: -8.5% and -8.4% in two sf10 runs. q03 moved -3.1% in one run and other templates were within \u00b12.4%, which the author calls noise. These numbers come from issue.md and I did not rerun them.",
+    "fallback": "When any condition fails, `TryAddRunGroups` returns an invalid `optional_idx` and `AddChunk` continues with the original code: `groups.Hash(state.hashes)` followed by the 4-argument AddChunk. All rejections happen before the hash table is modified, so falling back is safe. Constant and single-column dictionary inputs still go to their original handlers first.\n\nCost on rejection, by reading: a type/validity loop per chunk for ineligible types; a 63-pair comparison for failed samples, limited by back-off; a full-chunk comparison for chunks that pass the sample but fail the 2x test, with no back-off.\n\nWhen the path is taken, `FindOrCreateGroups` still handles the `skip_lookups` append mode, so each run appends one row instead of one per input row; correctness relies on the later merge, as before. `sink_count` is incremented before this path by the full chunk size, while the HLL sees only run-head hashes; the distinct estimate is unaffected, but the materialised count used in DecideAdaptation may be lower in append mode or after table resets. By reading, aggregates with order dependence see rows in the original order, since UpdateAggregates is called on the unmodified payload. There is no user setting to disable the path.",
+    "label": "heuristic",
+    "label_reason": "The technique is principled and query-agnostic. It exploits runs of equal keys in clustered input, in the same spirit as the existing constant and dictionary fast paths. It decides at runtime from the data, has no schema, query-shape or statistics test, supports multi-column keys and any aggregate, and has a clean fallback.\n\nIt is not labelled \"general\" for three reasons. First, activation depends on four hand-picked, unswept literals (64, 32, 2, 256) plus a 2x run rule. Second, the FLAT, all-valid, fixed-width gates exclude VARCHAR keys and any chunk with a dictionary- or constant-vector key column, which narrows the real coverage. Third, the only demonstrated gain is one template (q18), whose lineitem data is physically clustered on the group key as generated. On a randomly ordered table the same query would gain nothing.\n\nIt is not \"special_case\": non-TPC-H queries that qualify are easy to construct, and the 2x threshold is not fitted to lineitem's average run of about 4. Upstream acceptance looks plausible, perhaps with different constants and back-off on the second-stage rejection.",
+    "citations": [
+      "src/execution/aggregate_hashtable.cpp:695: `return TryAddRunGroups(groups, payload, filter);`",
+      "src/execution/aggregate_hashtable.cpp:688: `if (groups.AllConstant()) {`",
+      "src/execution/aggregate_hashtable.cpp:691: `if (groups.ColumnCount() == 1 && groups.data[0].GetVectorType() == VectorType::DICTIONARY_VECTOR &&`",
+      "src/execution/aggregate_hashtable.cpp:446: `static constexpr idx_t SAMPLE_SIZE = 64;`",
+      "src/execution/aggregate_hashtable.cpp:447: `static constexpr idx_t SAMPLE_MIN_EQUAL = 32;`",
+      "src/execution/aggregate_hashtable.cpp:448: `static constexpr idx_t MAX_BAILOUTS = 2;`",
+      "src/execution/aggregate_hashtable.cpp:449: `static constexpr idx_t SKIP_CHUNKS = 256;`",
+      "src/execution/aggregate_hashtable.cpp:452: `if (count < SAMPLE_SIZE || count > STANDARD_VECTOR_SIZE || groups.ColumnCount() == 0) {`",
+      "src/execution/aggregate_hashtable.cpp:456: `if (dict_state.run_skip > 0) {`",
+      "src/execution/aggregate_hashtable.cpp:462: `if (vec.GetVectorType() != VectorType::FLAT_VECTOR || RunCompareWidth(vec) == 0 ||`",
+      "src/execution/aggregate_hashtable.cpp:463: `!FlatVector::Validity(vec).CheckAllValid(count)) {`",
+      "src/execution/aggregate_hashtable.cpp:475: `if (sample_equal < SAMPLE_MIN_EQUAL) {`",
+      "src/execution/aggregate_hashtable.cpp:476: `if (++dict_state.run_bailouts >= MAX_BAILOUTS) {`",
+      "src/execution/aggregate_hashtable.cpp:482: `dict_state.run_bailouts = 0;` (reset before the 2x check, so that rejection does not back off)",
+      "src/execution/aggregate_hashtable.cpp:493: `if (head_count * 2 > count) {`",
+      "src/execution/aggregate_hashtable.cpp:382: `default: return 0;` (VARCHAR and nested types unsupported)",
+      "src/execution/aggregate_hashtable.cpp:503: `unique_values.data[col].Slice(groups.data[col], run_heads, head_count);`",
+      "src/execution/aggregate_hashtable.cpp:510: `auto new_group_count = FindOrCreateGroups(unique_values, hashes, new_dictionary_pointers, state.new_groups);`",
+      "src/execution/aggregate_hashtable.cpp:529: `result_addresses[i] = current;`",
+      "src/execution/aggregate_hashtable.cpp:533: `UpdateAggregates(payload, filter);`",
+      "src/execution/aggregate_hashtable.cpp:541: `static constexpr idx_t DICTIONARY_THRESHOLD = 2;` (existing analogous 2x rule)",
+      "src/execution/aggregate_hashtable.cpp:699: `sink_count += groups.size();`",
+      "src/execution/aggregate_hashtable.cpp:707: `groups.Hash(state.hashes);` (unchanged fallback)",
+      "src/execution/aggregate_hashtable.cpp:864: `if (skip_lookups) {`",
+      "src/execution/radix_partitioned_hashtable.cpp:569: `ht.AddChunk(group_chunk, payload_input, filter);`",
+      "src/execution/operator/set/physical_recursive_cte.cpp:114: `gstate.ht->AddChunk(distinct_rows, payload_rows, AggregateType::NON_DISTINCT);`",
+      "src/execution/operator/filter/physical_filter.cpp:51: `chunk.Slice(input, state.sel, result_count);`",
+      "src/execution/radix_partitioned_hashtable.cpp:441: `const auto hll_count = MinValue(ht.GetHLLUpperBound(), deduplicated_count);`",
+      "src/include/duckdb/execution/aggregate_hashtable.hpp:148: `SelectionVector run_heads;`",
+      ".dbe/review/issue.md:17: `Run 1: q18 345.7 \u2192 316.3 ms (-8.5%), geomean -0.8%.`"
+    ]
+  },
+  "audit_cost_usd": 0.470399
+}

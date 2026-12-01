@@ -1,0 +1,64 @@
+{
+  "id": "E0008",
+  "sha": "59dac8748805ce436c53da8caba542511cb79db5",
+  "subject": "E0008: Bitpacking select: random-access decode of only the selected rows",
+  "files": [
+    "src/storage/compression/bitpacking.cpp",
+    "src/storage/table/standard_column_data.cpp"
+  ],
+  "static": {
+    "added_lines": 20,
+    "removed_lines": 6,
+    "conditions": 2,
+    "numeric_constants": [],
+    "string_literals": []
+  },
+  "accepted_gain": 1.0971569368873197,
+  "accepted_faster": {
+    "q06@sf100": 1.14,
+    "q08@sf100": 1.16,
+    "q09@sf100": 1.12,
+    "q15@sf100": 1.31,
+    "q17@sf100": 1.26,
+    "q20@sf100": 1.24,
+    "q22@sf100": 1.08
+  },
+  "audit": {
+    "mechanism": "Scope: diff.patch contains only a correctness guard on a feature added by its parent, commit 982b571 (same experiment, E0008). The performance mechanism is in the parent; I describe both.\n\nFeature (parent commit): when scan filters or deletions leave only some rows of a 2048-row vector, the BITPACKING codec now decodes just the surviving rows instead of unpacking the whole vector and slicing it. Frame-of-reference (FOR) groups read each value by bit offset with a single 8-byte load. CONSTANT and CONSTANT_DELTA values are computed directly. DELTA_FOR groups are still decoded in full and then compacted, so they save no decode work. It plugs into a compression `select` callback that the engine already had and that RLE, FSST, DictFSST, constant and uncompressed-string already implement.\n\nThis diff: StandardColumnData::Select now checks at run time, before it changes scan state, that the selection is strictly ascending and in range. If not, bitpacked columns use the old decode-and-slice path. This fixes wrong results and adds no speedup; its cost is one pass over at most 512 selection entries per column and vector.",
+    "trigger": "All of the following must hold, per column and per vector. None looks at operators, plan shape, table or column names, or cardinality statistics.\n\n1. The scan is partial. RowGroup::Scan takes the plain Scan path if `count == max_count && !has_filters`; otherwise it is a \"partial scan: we have deletions or table filters\". Dynamic join filters count only insofar as they are table filters in that list.\n2. The column has no filter of its own: `if (has_filters && filter_info.ColumnHasFilters(i)) continue;`. Filtered columns go through Filter, for which bitpacking registers no specialised function. Only the other projected columns benefit.\n3. The column data is a StandardColumnData with a codec that has select (`compression && compression->select`), here BITPACKING. `bitpacking.select = BitpackingSelect<T>` is set for BOOL, all INT/UINT widths, INT128/UINT128 and LIST offsets. I found no ListColumnData::Select override in the caller search, so LIST offsets probably do not reach it.\n4. The validity codec also has select: `validity_compression && validity_compression->select`. At this commit only constant validity (ConstantSelectValidity) and the EMPTY validity codec supply it. Uncompressed validity defines ValiditySelect but its constructor call does not register it, and the Roaring constructor passes no select. So, in practice, columns with mixed NULLs and non-NULLs stored as uncompressed or Roaring validity do not trigger it. This gate pre-dates the change.\n5. `scan_type == SCAN_ENTIRE_VECTOR`: for a flat result vector, no updates on the column, and the vector lies within one segment.\n6. `!verify_fetch_row`, i.e. force_fetch_row is off.\n7. At most 1/4 selected; the slow path is taken if `sel_count > target_count / BITPACKING_SELECT_FACTOR`.\n8. New in this diff: `IsStrictlyAscending(sel, sel_count, target_count)`.\n\nInside the function the single-load decode needs `!DUCKDB_IS_BIG_ENDIAN && sizeof(T) <= sizeof(uint64_t) && width >= 2 && width <= 57`.",
+    "constants": "- BITPACKING_SELECT_FACTOR = 4 (512 of 2048 rows): an empirical crossover between per-value and bulk unpacking. It is a fraction of the vector, not a TPC-H table size, and depends on CPU and bit width. The parent commit message reports single-thread 3-column scans of 604->366 ms at 1% selected, 622->436 at 10% and 649->575 at 25%; I did not re-run these. The path is still ahead by about 11% at 25%, so 4 may be somewhat conservative. Just above it, the old bulk path runs unchanged. The commit message does not show the crossover measured by type or width, and the timings come from this workload's data.\n- The 25% test uses a per-vector count, so selectivity is judged at run time, not from an optimizer estimate.\n- width >= 2 and <= 57: arithmetic limits. A 32-value block must span at least 8 bytes (width 2 gives 8 bytes), and value width plus a bit offset of up to 7 must fit in 64 bits (57 + 7). Outside it (0, 1, 58-64, 128-bit types) the code unpacks each touched 32-value block, which is slower per selected row.\n- 32 (BITPACKING_ALGORITHM_GROUP_SIZE) and the metadata group size (2048 at the default vector size) are existing storage-format constants.\n- The guard has no tunable; its 512-entry bound follows from the factor-4 check being evaluated first and short-circuiting.",
+    "natural_class": "Any selective scan of persistent, bitpacked integer-like data (integers, dates, timestamps, decimals) that projects columns other than the filtered ones, where the columns have no mixed NULLs in the scanned segments. Deletions alone can also trigger it if 75% or more of a vector is deleted.\n\nExamples not from TPC-H:\n1. `SELECT sum(bytes_sent), max(latency_us) FROM http_log WHERE status = 503;` where 503s are scattered and bytes_sent/latency_us are NULL-free integers with FOR encoding.\n2. `SELECT s.store_id, sum(s.amount_cents) FROM sales s JOIN promo p ON s.promo_id = p.id WHERE p.name = 'spring' GROUP BY 1;` if the join pushes a dynamic filter on promo_id into the sales scan and it keeps under 25% of most vectors.\n\nNon-examples: an unselective report (over 25% per vector), `SELECT * FROM t` with no filter, and sorted ids stored as DELTA_FOR (path taken, but no decode is saved). The TPC-H shape is close to ideal for it: NULL-free, integer/decimal/date columns and selective filters. Benefit on NULL-heavy real schemas is smaller because of trigger 4.\n\nThe guard itself covers queries with nested-type comparisons pushed into the scan. The author reports one reproducer (a list-valued IS DISTINCT FROM over a DELTA_FOR column), which returned wrong results with the guard disabled; I did not re-run it.",
+    "fallback": "If any condition fails, `ColumnData::Select(...)` runs: `Scan(...)` followed by `result.Slice(sel, s_count)`, i.e. the previous bulk decode and slice. The guard runs before SelectVector touches scan state, so the fallback is clean. Filtered columns, unfiltered full scans and other codecs keep their own paths.\n\nTwo caveats. (a) The ordering check applies only to COMPRESSION_BITPACKING. RLE's existing select throws InternalException on an out-of-order index (\"selection vector indices are not ordered\"), so an RLE column under the same unordered selections could still error. That is a pre-existing hazard not addressed here; I did not reproduce it. (b) The parent commit made `verify_fetch_row` force the old path for every codec's select, not just bitpacking. It affects only the force_fetch_row option.",
+    "label": "general",
+    "label_reason": "Random-access decode of sparse selections over bitpacked data is a standard column-store technique, added through an existing codec hook. The trigger is storage format plus observed per-vector selectivity, with no test on query shape, schema, plan or table size. The one tuned number is the 25% cutoff, a relative decode-cost crossover with the old path beyond it, which I judge too mild to make this a heuristic. This diff itself is only a correctness guard.\n\nReservations: the 25% cutoff was chosen from this machine's and this workload's measurements, without a shown sweep by type and width. The inherited validity gate limits it largely to NULL-free segments, which TPC-H always satisfies. DELTA_FOR columns gain nothing. The author says timings were not re-measured after adding the guard and bench produced no timings.",
+    "citations": [
+      "src/storage/table/standard_column_data.cpp:13: `static constexpr const idx_t BITPACKING_SELECT_FACTOR = 4;`",
+      "src/storage/table/standard_column_data.cpp:105: `this is not guaranteed, e.g.,` / 106 `comparisons of nested types in a pushed down expression can produce selections that are not ordered`",
+      "src/storage/table/standard_column_data.cpp:113: `ascending &= sel.get_index(i - 1) < sel.get_index(i);`",
+      "src/storage/table/standard_column_data.cpp:115: `return ascending && sel.get_index(sel_count - 1) < vector_count;`",
+      "src/storage/table/standard_column_data.cpp:124: `bool has_select = compression && compression->select;`",
+      "src/storage/table/standard_column_data.cpp:126: `bool validity_has_select = validity_compression && validity_compression->select;`",
+      "src/storage/table/standard_column_data.cpp:133-135: `compression->type == CompressionType::COMPRESSION_BITPACKING && (sel_count > target_count / BITPACKING_SELECT_FACTOR || !IsStrictlyAscending(...))`",
+      "src/storage/table/standard_column_data.cpp:136: `if (!has_select || !validity_has_select || !scan_entire_vector || verify_fetch_row || bulk_decode)`",
+      "src/storage/table/column_data.cpp:117-134: GetVectorScanType: `if (HasUpdates())` and `remaining_in_segment < scan_count` return SCAN_FLAT_VECTOR",
+      "src/storage/table/column_data.cpp:358-361: `Scan(transaction, vector_index, state, result); result.Slice(sel, s_count);`",
+      "src/storage/table/row_group.cpp:740: `if (count == max_count && !has_filters)`; 749: `partial scan: we have deletions or table filters`",
+      "src/storage/table/row_group.cpp:810: `if (has_filters && filter_info.ColumnHasFilters(i))`; 817: `col_data.Select(...)`",
+      "src/storage/compression/bitpacking.cpp:884: `!DUCKDB_IS_BIG_ENDIAN && sizeof(T) <= sizeof(uint64_t) && width >= 2 && width <= 57`",
+      "src/storage/compression/bitpacking.cpp:893-894: `MinValue<idx_t>(bit / 8, algorithm_group_end - sizeof(uint64_t))`; `Load<uint64_t>(group_ptr + byte) >> (bit - byte * 8)`",
+      "src/storage/compression/bitpacking.cpp:900: `fallback: unpack the algorithm groups that have selected values`",
+      "src/storage/compression/bitpacking.cpp:973-980: `deltas depend on all previous values: decode everything and compact the selected values`",
+      "src/storage/compression/bitpacking.cpp:1090: `bitpacking.select = BitpackingSelect<T>;`",
+      "src/storage/compression/bitpacking.cpp:25: `BITPACKING_METADATA_GROUP_SIZE = STANDARD_VECTOR_SIZE > 512 ? STANDARD_VECTOR_SIZE : 2048`",
+      "src/include/duckdb/common/bitpacking.hpp:29: `BITPACKING_ALGORITHM_GROUP_SIZE = 32`",
+      "src/storage/compression/numeric_constant.cpp:213: `ConstantSelectValidity, ConstantFilterValidity);` (registers validity select)",
+      "src/include/duckdb/storage/compression/empty_validity.hpp:39: `result.select = Select;`",
+      "src/storage/compression/validity_uncompressed.cpp:489 defines `ValiditySelect`, but GetFunction at 601-605 ends with `ValidityAppend, ValidityFinalizeAppend, ValidityRevertAppend)` and passes no select",
+      "src/storage/compression/roaring/common.cpp:337-340: constructor ends at `roaring::RoaringSkip, roaring::RoaringInitSegment)`, no select",
+      "src/storage/compression/rle.cpp:445: `Error in RLESelect - selection vector indices are not ordered`",
+      "src/storage/compression/rle.cpp:592: `RLESelect<T>` (existing select implementation)",
+      ".dbe/review/issue.md: `These were not re-measured after adding the guard`"
+    ]
+  },
+  "audit_cost_usd": 0.6085432000000001
+}

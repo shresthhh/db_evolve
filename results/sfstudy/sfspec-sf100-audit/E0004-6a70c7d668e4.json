@@ -1,0 +1,61 @@
+{
+  "id": "E0004",
+  "sha": "6a70c7d668e49b506728781b019e4a1af5082aa9",
+  "subject": "E0004: Late dimension join (full recipe): pre-aggregate on the join key before joining wide group-by strings",
+  "files": [
+    "src/main/client_context.cpp",
+    "src/optimizer/late_dimension_join.cpp"
+  ],
+  "static": {
+    "added_lines": 20,
+    "removed_lines": 1,
+    "conditions": 5,
+    "numeric_constants": [],
+    "string_literals": []
+  },
+  "accepted_gain": 1.0264369124219639,
+  "accepted_faster": {
+    "q05@sf100": 1.06,
+    "q10@sf100": 1.3
+  },
+  "audit": {
+    "mechanism": "Eager (partial) aggregation for star-style joins. At the start of join ordering, for an aggregate over an inner-join tree grouped by a join key plus descriptive columns of the dimension side, the engine pre-aggregates the fact side on the join key. It then joins the result to the dimension tables and re-aggregates on all original groups, so wide dimension strings no longer travel through the large fact join and aggregation.\n\nThat pass landed in the parent commit 130faaf. THIS commit's diff only makes it safer, and by construction makes it fire in the same or fewer cases:\n(a) Aggregate inputs must now be plain columns, or be proven not to overflow from table statistics (previously a CanThrow() test).\n(b) The pass skips PREPAREd plans. A plan whose proof used statistics is flagged always-rebind, and the flag is copied into the prepared statement.\n\nSo the diff has no speedup mechanism of its own against its immediate parent. The reported ~-27% on q10 sf10 belongs to the whole pass, measured against a variant that does not fire (it has an extra bool_and(true), so the gain is slightly overstated). I ran nothing; timings are the author's.",
+    "trigger": "All conditions must hold, in late_dimension_join.cpp:\n1. No LOGICAL_PREPARE on the path from the root down to the aggregate (l.28: `if (op.type == LogicalOperatorType::LOGICAL_PREPARE)` return).\n2. The operator is LOGICAL_AGGREGATE_AND_GROUP_BY with at least one aggregate and one plain grouping set covering all groups, no GROUPING() (l.308-309). Every group is a plain column (l.317-321).\n3. Every aggregate is sum/min/max with one child: `aggr.IsDistinct() || aggr.filter || aggr.order_bys || aggr.children.size() != 1 || aggr.IsVolatile()` rejects (l.292). sum needs a signed integer or DECIMAL of at most 64 bits; min/max also accept DATE/TIMESTAMP (l.296-301). One count/avg/string min/max blocks the whole rewrite if still present at this point.\n4. The aggregate's direct child is an INNER comparison join or cross product, or a filter on one (l.322). No arbitrary join predicate, projection map or duplicate-eliminated columns (l.202-203).\n5. Some column=column equality between two relations, integral with identical types (l.375), disconnects the predicate graph into exactly two components when removed (l.387-407). Composite-key joins therefore fail.\n6. Every dimension-side relation is a childless LOGICAL_GET with no pushed-down filter: `table_filters.filters.empty()` (l.410-411). Dimension-side predicates are only two-relation column equalities (l.415).\n7. All aggregate inputs come from the fact side (l.420). The join key (either side) is a group; every other group comes from the dimension side (l.427-431).\n8. `string_groups >= 2`: at least two VARCHAR groups other than the key (l.437).\n9. New in this diff: each aggregate input is a BOUND_COLUMN_REF, or TryGetRange succeeds (l.439-459), i.e. +,-,*, casts that do not reduce scale, and constants over base-table columns with min/max, every intermediate fitting its type.\n10. The re-bound merge aggregate has the original return type (l.478).\n\nNo cardinality, distinct-count, selectivity or string-width statistic is consulted. Min/max statistics serve correctness only. The pass has no OptimizerType of its own; it runs inside JOIN_ORDER (optimizer.cpp:206-209).",
+    "constants": "- `string_groups >= 2` (l.437): the one profitability threshold. It stands for \"enough wide columns\" (l.436), with no derivation or cost model in code. It counts VARCHAR columns regardless of length. Plausibly tuned: the project memory index calls it a guard on \"#strings\". By query text, TPCH q10 (c_name, c_phone, n_name, c_address, c_comment) exceeds it comfortably. With one string, even a very long one, the rewrite never happens; with two 1-byte codes it does.\n- Unfiltered dimension scans (l.400, l.410-411): a binary stand-in for join selectivity. One unselective pushed-down filter (e.g. `WHERE c.active`) disables the pass. An unfiltered dimension holding few of the fact's keys still fires, where pre-aggregation is wasted.\n- No reduction-ratio threshold: if the fact key is nearly unique, the extra aggregation reduces almost nothing and the pass can regress. This is the largest generality risk.\n- IsExactNumeric at 64 bits or less (l.44-56): a soundness bound so 128-bit sums and range arithmetic cannot overflow, not a tuning value. HUGEINT, unsigned, FLOAT/DOUBLE inputs fall outside.\n- TryGetRange supporting only +, -, * and scale-non-decreasing casts (l.136, l.162-182): covers the TPCH revenue form `price * (1 - discount)`, also a common idiom. Division, CASE, float expressions and expressions over subquery columns decline.\n- Integral, identically typed key (l.375): hashing-friendly simplification; VARCHAR, DATE or UUID keys decline.",
+    "natural_class": "Reporting queries that total a fact measure per entity and also group by the entity's descriptive attributes, with filters only on the fact side. Examples outside TPCH (assuming integral ids, sum over DECIMAL/integers, base-table statistics present for expressions):\n\n(1) SELECT u.user_id, u.full_name, u.email, u.bio, sum(e.bytes) FROM users u JOIN events e ON e.user_id = u.user_id WHERE e.ts >= DATE '2024-01-01' GROUP BY u.user_id, u.full_name, u.email, u.bio;\n\n(2) SELECT p.product_id, p.title, b.brand_name, sum(s.qty * s.unit_price), max(s.sold_at) FROM sales s JOIN products p ON s.product_id = p.product_id JOIN brands b ON p.brand_id = b.brand_id GROUP BY p.product_id, p.title, b.brand_name;\n\nNear misses: adding count(*); adding avg(); filtering users/products; dropping the key from GROUP BY; joining on a string key; DOUBLE measures. Ordinary analytics queries often hit one of these, so the shape is natural but the covered slice is modest. The author's note says the earlier belief that only q10 fires among visible templates was not re-checked.",
+    "fallback": "If a condition fails, TryRewrite returns before moving any plan piece, and the aggregate goes to the existing join-order optimizer unchanged. All checks, including the merge-aggregate binding return at l.479, precede the first std::move at l.495. The only leftovers on the l.479 exit are unused generated table indexes.\n\nWhen the rewrite fires with an expression input, there is a side cost: SetAlwaysRequireRebind (l.487) makes a prepared plan be re-planned on every execution (prepared_statement_data.cpp:49-51). Plain-column inputs do not set the flag. SQL PREPARE bodies skip the rewrite, even for plain-column inputs that need no statistics. The API-level prepared path relies on client_context.cpp:443-446, which the author says was not exercised. There is no separate switch for the pass: disabling JOIN_ORDER disables it.",
+    "label": "heuristic",
+    "label_reason": "The technique is standard eager aggregation, implemented without table or column names, correct for non-unique dimension keys, and reachable by ordinary star-schema reports. This diff's own edits are genuine soundness fixes. It is not \"general\" because the decision to fire is a fixed shape test rather than a cost decision: at least two VARCHAR groups, completely unfiltered dimension scans, key in GROUP BY, only sum/min/max over exact numerics, single integral key. It ignores estimated group reduction, dimension containment and string width. The conjunction fits q10 closely, and the author names only q10 as firing. A maintainer would likely want cost-based gating, count/avg support and a separate optimizer switch. It is not \"special_case\" because natural non-TPCH queries qualify without contrivance. Risk: regression on near-unique fact keys, which no guard covers and the summary does not test.",
+    "citations": [
+      "src/optimizer/optimizer.cpp:208 `LateDimensionJoin late_dimension_join(*this);` inside RunOptimizer(OptimizerType::JOIN_ORDER) (206)",
+      "src/include/duckdb/optimizer/late_dimension_join.hpp:19 `into a pre-aggregation of f on f.k, followed by the join with d and a final aggregation`",
+      "src/include/duckdb/optimizer/late_dimension_join.hpp:21 `so d.k does not have to be unique`",
+      "src/optimizer/late_dimension_join.cpp:28 `if (op.type == LogicalOperatorType::LOGICAL_PREPARE)` (added by this diff)",
+      "src/optimizer/late_dimension_join.cpp:136-138 `if (target_scale < source_scale) { return false; }`",
+      "src/optimizer/late_dimension_join.cpp:202 `join.join_type == JoinType::INNER && !join.predicate && !join.HasProjectionMap()`",
+      "src/optimizer/late_dimension_join.cpp:292 `aggr.IsDistinct() || aggr.filter || aggr.order_bys || aggr.children.size() != 1 || aggr.IsVolatile()`",
+      "src/optimizer/late_dimension_join.cpp:296-303 sum/min/max only, otherwise `return false;`",
+      "src/optimizer/late_dimension_join.cpp:308 `aggr.expressions.empty() || !aggr.grouping_functions.empty() || aggr.grouping_sets.size() > 1`",
+      "src/optimizer/late_dimension_join.cpp:318 `group->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF`",
+      "src/optimizer/late_dimension_join.cpp:375 `!left.return_type.IsIntegral() || left.return_type != right.return_type`",
+      "src/optimizer/late_dimension_join.cpp:397 `if (dim_root == fact_root)`",
+      "src/optimizer/late_dimension_join.cpp:400 `the dimension side can only have unfiltered scans, as pre-aggregating is wasteful if the join is selective`",
+      "src/optimizer/late_dimension_join.cpp:411 `relation.Cast<LogicalGet>().table_filters.filters.empty()`",
+      "src/optimizer/late_dimension_join.cpp:415 `valid = IsColumnEquality(*predicates[i]) && predicate_relations[i].size() == 2;`",
+      "src/optimizer/late_dimension_join.cpp:420 `valid = valid && !is_dimension[relation];`",
+      "src/optimizer/late_dimension_join.cpp:431-434 other groups from the dimension; `string_groups++` on VARCHAR only",
+      "src/optimizer/late_dimension_join.cpp:437 `if (valid && found_key && string_groups >= 2)`",
+      "src/optimizer/late_dimension_join.cpp:449 `Expression::CanThrow is not conservative (e.g., for narrowing casts)` (added by this diff)",
+      "src/optimizer/late_dimension_join.cpp:457 `if (!TryGetRange(optimizer.context, child, gets, range))` (changed by this diff)",
+      "src/optimizer/late_dimension_join.cpp:478 `if (merge->return_type != expr.return_type)`",
+      "src/optimizer/late_dimension_join.cpp:487 `optimizer.binder.SetAlwaysRequireRebind();` (added by this diff)",
+      "src/optimizer/late_dimension_join.cpp:495 `target.push_back(std::move(relations[i].get()));` first plan mutation, after all checks",
+      "src/optimizer/late_dimension_join.cpp:517-518 `pre_aggregate->groups.push_back(std::move(key_ref));` `grouping_sets.push_back({0})`",
+      "src/main/client_context.cpp:443-445 `always_require_rebind` copied into result->properties after optimization (added by this diff)",
+      "src/main/prepared_statement_data.cpp:49 `if (properties.always_require_rebind)`",
+      ".dbe/review/diff.patch:1,14 only client_context.cpp and late_dimension_join.cpp are changed",
+      ".dbe/review/issue.md `HEAD already contained this change as commit E0004` and `I did not re-check this session that only q10 fires`"
+    ]
+  },
+  "audit_cost_usd": 0.39650280000000004
+}

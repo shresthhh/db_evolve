@@ -1,0 +1,78 @@
+{
+  "id": "E0001",
+  "sha": "4694a524ac5cc8531eb241737587148717c16b71",
+  "subject": "E0001: Filter-first join order: infix LIKE selectivity plus Bloom filter for multi-key equi joins",
+  "files": [
+    "src/execution/join_hashtable.cpp",
+    "src/execution/operator/join/physical_hash_join.cpp",
+    "src/include/duckdb/execution/join_hashtable.hpp",
+    "src/optimizer/join_order/relation_statistics_helper.cpp"
+  ],
+  "static": {
+    "added_lines": 142,
+    "removed_lines": 10,
+    "conditions": 16,
+    "numeric_constants": [
+      "0.05",
+      "1.0",
+      "8.0"
+    ],
+    "string_literals": [
+      "\"contains\"",
+      "\"duckdb/planner/filter/expression_filter.hpp\""
+    ]
+  },
+  "accepted_gain": 1.0444966114338299,
+  "accepted_faster": {
+    "q09@sf100": 1.34,
+    "q20@sf100": 1.14
+  },
+  "audit": {
+    "mechanism": "Two independent changes. (1) The join-order optimizer now assumes that a scan with a pushed-down substring search, contains(column, constant) or LIKE '%constant%', returns at most 5% of the base table. Previously such a filter got the 20% default if no equality estimate applied. This can change join order, build sides and downstream estimates. (2) Hash joins with several equality keys can now push a Bloom filter into the probe scan. Upstream allowed this for single-key joins only. The filter covers one key column, the eligible integer key with the widest build min/max span. It is filled during hash-table finalize by gathering and re-hashing that column from the build rows. Single-key Bloom filters keep their old rules.",
+    "trigger": "Part 1, scan cardinality, in ExtractGetStats (called per LogicalGet from relation_manager.cpp:368). All must hold:\n- The predicate is a table filter of type EXPRESSION_FILTER, or sits in a CONJUNCTION_AND: \"filter.filter_type != TableFilterType::EXPRESSION_FILTER\" -> false. This needs a scan with pushdown_expression; DuckDB tables, read_duckdb and Parquet set it.\n- \"func.function.name != \\\"contains\\\" || func.children.size() != 2\" -> false.\n- Haystack is a bare VARCHAR BOUND_REF or BOUND_COLUMN_REF; needle is a VARCHAR BOUND_CONSTANT: \"!needle_value.IsNull() && !StringValue::Get(needle_value).empty()\".\n- Direct contains() calls qualify. So does LIKE when LikeOptimizationRule rewrites it: it needs leading and trailing %, and no inner % or _. NOT LIKE is wrapped in OPERATOR_NOT and does not match. ORs, lower(col), prefix, suffix, and '%a%b%' do not match. ILIKE is not tested for.\n- There is no test on needle length, table size, statistics or joins. The result is MinValue with the other estimates, so it only lowers cardinality and does not multiply with other filters.\n\nPart 2, multi-key Bloom filter. All must hold:\n- Join type is not MARK, SINGLE, LEFT, OUTER, ANTI, RIGHT_ANTI or RIGHT_SEMI (existing exclusion in GenerateJoinFilters).\n- More than one condition, and every one is COMPARE_EQUAL: \"can_use_bf = can_use_bf && condition.comparison == ExpressionType::COMPARE_EQUAL\". Any <> or IS NOT DISTINCT FROM condition disables it.\n- A key was pushed down to a scan. All pushed keys must resolve to the same LogicalGet: \"filter.probe_column_index.table_index != get.table_index\" -> return. Composite keys whose columns come from different probe tables get nothing.\n- The key has no cast against the storage type (\"!has_cast\"), is not nested, and its build min and max are non-NULL and different.\n- It is the selected key: \"bloom_filter_condition == optional_idx(filter_idx)\", chosen by \"span > widest_span\". Non-integral keys have span 0, so an integral key with differing min/max wins over them; among ties the first wins.\n- \"build_side_has_filter\", a subtree check for a filtered GET, FILTER or TOP_N.\n- \"build_to_probe_ratio > (multi_key ? 8.0 : 1.0)\", estimated probe rows over actual build rows.\n- Not a perfect hash join (those require one condition anyway), build non-empty, and not the external-join path, which returns before FinalizeFilters.",
+    "constants": "INFIX_SELECTIVITY = 0.05 (relation_statistics_helper.cpp:84). No derivation is given in code or issue text. Fixed default selectivities for infix LIKE are an ordinary optimizer technique, but the value is very close to the workload's truth. P_NAME has 5 words (P_NAME_SCL 5) out of 92 colors (COUNT|92), so a single colour word matches about 5/92 = 5.4% of part. In the bundled query templates only q09 (\"p_name LIKE '%green%'\") has a predicate that becomes a positive contains(). Tuned-to-workload is plausible but not proven. Outside: there is no gradient. A one-letter needle and a 30-letter needle both get 5%, so unselective substrings (LIKE '%a%') are now underestimated by up to 20x, rather than 5x before, and can make worse join orders. If an equality filter already estimates below 5%, nothing changes.\n\nMulti-key probe/build ratio 8.0 (physical_hash_join.cpp, CanUseBloomFilter). No derivation in code beyond the comment \"many more if we have to hash one of multiple keys separately\". The single-key value stays 1.0 (upstream). It is a power of two and may be a conservative guess or tuned; the material has no sensitivity sweep. At ratio 8 or less, no multi-key BF is built, though min/max filters are still pushed. The numerator is an estimate, so part 1's lower estimates can move a join across the cutoff.\n\nWidest span (widest_span = -1, span = 0 for non-integral): a heuristic, not a tunable constant. Span is used as a proxy for selectivity; the comment says \"likely to be the most selective one\". It can be wrong: a sparse wide key is not necessarily more filtering, and DATE, TIMESTAMP, DECIMAL and VARCHAR keys score 0. It suits a partkey/suppkey pair, where partkey has the wider domain.\n\nBF_THRESHOLD = 0.25 and BF_CHECK_N = 75 are upstream. They pause a BF per scan state after 75 vectors if at least 25% of rows pass, which limits probe cost of a bad choice but not the build-side hash cost.\n\nBF size (12 bits per key) is upstream and unchanged.",
+    "natural_class": "Part 1: any join query with a substring search on a table column. Example: SELECT c.country, count(*) FROM web_events e JOIN pages p ON e.page_id = p.id JOIN customers c ON e.customer_id = c.id WHERE p.url LIKE '%checkout%' GROUP BY c.country. Benefit depends on the true selectivity being nearer 5% than 20%; a common substring is made worse.\n\nPart 2: selective joins on a composite key where a much larger fact table holds all key columns. Examples:\n(a) SELECT sum(f.amount) FROM invoice_lines f JOIN invoices i ON f.company_id = i.company_id AND f.invoice_no = i.invoice_no WHERE i.status = 'DISPUTED';\n(b) SELECT * FROM readings r JOIN devices d ON r.site_id = d.site_id AND r.device_id = d.device_id WHERE d.firmware = '1.0.3';\nBoth need the build to be over 8x smaller than the estimated probe, uncast keys, and the chosen key alone to be selective. If only the combination filters, the BF passes most rows, pauses after 75 vectors, and its build cost is wasted. These examples were constructed from the code and not run.",
+    "fallback": "Part 1: with no positive contains filter, has_infix_filter stays false and the old estimate (equality estimate or 20% default) is used unchanged. No query result depends on it, but a plan can change in either direction.\n\nPart 2: if no condition is selected or any test fails, no BF is built and the min/max, constant and IN filters are pushed as before; multi-key joins then run the old path. Single-key joins still insert the join hashes (\"if (conditions.size() == 1)\") with the 1.0 ratio. The one structural change for them is that selection passes through SelectBloomFilterCondition, which returns key 0. The BF is an optional pre-filter: the hash join still checks all keys, so false positives are harmless. Correctness rests on every build row's key being inserted, with only NULL keys skipped; the conditions are all COMPARE_EQUAL, so NULLs never match. The author reports matching results on several join variants but did not confirm the external-join case; by code, external joins return before FinalizeFilters. The author also did not establish that pushdown through LIMIT is safe in general; that recursion predates this change, but the multi-key BF inherits it.",
+    "label": "heuristic",
+    "label_reason": "Both parts are general in kind. A default selectivity for infix LIKE and Bloom filter pushdown for composite keys are standard ideas, and no table, column or query name is tested. Ordinary non-TPCH queries qualify, so special_case would be too harsh. It is not \"general\" because three choices are unjustified and fit the benchmark well. The flat 5% ignores needle length and nearly equals the 5/92 true selectivity of TPCH's p_name; q09 is the only query template whose predicate becomes a positive contains(). The 8x ratio has no sensitivity evidence. The widest-integer-span rule favours partkey over suppkey in q09 and q20, the two queries the author reports improving. Reported gains are q09 -40% and q20 -14%; the author left many queries untimed and could not exclude a small q02 regression. The 5% constant is the weakest part: for common substrings it is a worse estimate than before. The Bloom filter part is the more principled and more upstreamable of the two.",
+    "citations": [
+      "src/optimizer/join_order/relation_statistics_helper.cpp:84 `static constexpr double INFIX_SELECTIVITY = 0.05;`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:96 `if (filter.filter_type != TableFilterType::EXPRESSION_FILTER)`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:104 `if (func.function.name != \"contains\" || func.children.size() != 2)`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:117 `return !needle_value.IsNull() && !StringValue::Get(needle_value).empty();`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:187-191 `if (!has_equality_filter && has_non_optional_filters)` (the 20% default path)",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:192-195 `cardinality_after_filters = MinValue(cardinality_after_filters, infix_cardinality);`",
+      "src/include/duckdb/optimizer/join_order/relation_statistics_helper.hpp:57 `static constexpr double DEFAULT_SELECTIVITY = 0.2;`",
+      "src/optimizer/join_order/relation_manager.cpp:368 `RelationStatisticsHelper::ExtractGetStats(get, context)`",
+      "src/optimizer/rule/like_optimizations.cpp:90-91 `contains requires both a leading AND a trailing %`",
+      "src/optimizer/rule/like_optimizations.cpp:97 `if (pattern[i] == '%' || pattern[i] == '_')`",
+      "src/optimizer/rule/like_optimizations.cpp:156 `make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT` (NOT LIKE)",
+      "src/optimizer/filter_combiner.cpp:379 `if (!get.function.pushdown_expression)`",
+      "src/optimizer/filter_combiner.cpp:405 `make_uniq<ExpressionFilter>(std::move(filter_expr))`",
+      "src/function/table/table_scan.cpp:934 `scan_function.pushdown_expression = TableScanPushdownExpression;`",
+      "extension/parquet/parquet_multi_file_info.cpp:405 `table_function.pushdown_expression = ParquetScanPushdownExpression;`",
+      "src/execution/operator/join/physical_hash_join.cpp:777 `can_use_bf = can_use_bf && condition.comparison == ExpressionType::COMPARE_EQUAL;`",
+      "src/execution/operator/join/physical_hash_join.cpp:785 `build_to_probe_ratio > (multi_key ? 8.0 : 1.0)`",
+      "src/execution/operator/join/physical_hash_join.cpp:788 `return can_use_bf && build_side_has_filter && probe_larger_then_build;`",
+      "src/execution/operator/join/physical_hash_join.cpp:820 `static optional_idx SelectBloomFilterCondition(`",
+      "src/execution/operator/join/physical_hash_join.cpp:822-824 `if (op.conditions.size() == 1)` (single-key path returns key 0)",
+      "src/execution/operator/join/physical_hash_join.cpp:839-841 `min_val.IsNull() || max_val.IsNull() || Value::NotDistinctFrom(min_val, max_val)`",
+      "src/execution/operator/join/physical_hash_join.cpp:842-849 `if (key_type.IsIntegral())` ... `if (span > widest_span)`",
+      "src/execution/operator/join/physical_hash_join.cpp:941 `if (!has_cast && ht && bloom_filter_condition == optional_idx(filter_idx) &&`",
+      "src/execution/operator/join/physical_hash_join.cpp:1023-1024 `return SinkFinalizeType::READY;` (external join returns before FinalizeFilters at 1056)",
+      "src/execution/join_hashtable.cpp:717-740 `void JoinHashTable::InsertBloomFilterKey(` (gather, re-hash, skip NULL keys)",
+      "src/execution/join_hashtable.cpp:747 `if (conditions.size() == 1)`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:73 `op.join_type != JoinType::INNER || op.conditions.size() != 1`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:128-130 `if (filter.probe_column_index.table_index != get.table_index) { ... return;`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:184-204 `IsFiltering`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:208-219 excluded join types",
+      "src/include/duckdb/planner/filter/selectivity_optional_filter.hpp:52-53 `BF_THRESHOLD = 0.25f` / `BF_CHECK_N = 75`",
+      "src/planner/filter/selectivity_optional_filter.cpp:38-39 `status = FilterStatus::PAUSED_DUE_TO_HIGH_SELECTIVITY;`",
+      "extension/tpch/dbgen/include/dbgen/dists_dss.h `COUNT|92` (begin colors) and extension/tpch/dbgen/include/dbgen/dss.h:239 `#define P_NAME_SCL 5`",
+      "extension/tpch/dbgen/queries/q09.sql:24 `AND p_name LIKE '%green%'`",
+      "extension/tpch/dbgen/queries/q20.sql `l_partkey = ps_partkey AND l_suppkey = ps_suppkey`",
+      ".dbe/review/issue.md `q09.m0: about 553 ms -> 334 ms (-40%)`"
+    ]
+  },
+  "audit_cost_usd": 0.6659086000000001
+}

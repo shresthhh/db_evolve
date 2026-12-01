@@ -1,0 +1,70 @@
+{
+  "id": "E0010",
+  "sha": "0d814bef006553a4357af345773b1919fc15a6c9",
+  "subject": "E0010: Evaluate LIKE / contains / prefix / comparison filters directly on FSST codes (DFA) for filter-only string columns",
+  "files": [
+    "src/function/scalar/string/like.cpp",
+    "src/function/table/table_scan.cpp",
+    "src/include/duckdb/function/compression/compression.hpp",
+    "src/include/duckdb/function/scalar/string_common.hpp",
+    "src/include/duckdb/planner/table_filter_state.hpp",
+    "src/include/duckdb/storage/table/standard_column_data.hpp",
+    "src/storage/compression/fsst.cpp",
+    "src/storage/table/standard_column_data.cpp"
+  ],
+  "static": {
+    "added_lines": 690,
+    "removed_lines": 0,
+    "conditions": 57,
+    "numeric_constants": [
+      "255",
+      "256",
+      "512"
+    ],
+    "string_literals": [
+      "\"duckdb/function/compression/compression.hpp\"",
+      "\"duckdb/function/scalar/string_common.hpp\"",
+      "\"duckdb/function/scalar/string_functions.hpp\"",
+      "\"duckdb/planner/expression/bound_constant_expression.hpp\"",
+      "\"duckdb/planner/expression/bound_function_expression.hpp\"",
+      "\"duckdb/planner/expression/bound_operator_expression.hpp\"",
+      "\"duckdb/planner/filter/conjunction_filter.hpp\"",
+      "\"duckdb/planner/filter/constant_filter.hpp\"",
+      "\"duckdb/planner/filter/expression_filter.hpp\"",
+      "\"duckdb/planner/table_filter_state.hpp\""
+    ]
+  },
+  "accepted_gain": 1.0369821160906956,
+  "accepted_faster": {
+    "q13@sf100": 1.73,
+    "q20@sf100": 1.08
+  },
+  "audit": {
+    "mechanism": "For a VARCHAR column that is only used by a pushed-down table filter (not projected), and whose vector lies wholly in FSST-compressed segments, the scan no longer decompresses the strings. It compiles the filter once into a byte-level DFA with at most 64 states. LIKE without '_' or escapes, prefix, suffix and contains are built KMP-style; constant comparisons use a less/equal/greater automaton; NOT flips the accepting states; an AND becomes several DFAs applied one after another. After more than 256 values have been filtered in a segment, it builds a per-segment [state][FSST code] transition table, so each compressed code is one table lookup, with an escape state for literal bytes. Before that point it walks each code's symbol bytes through the byte DFA. Strings are matched 4 at a time in lockstep after a counting sort by compressed length, in batches of 512. Anchored predicates stop early when the DFA reaches an absorbing state. The column vector is then left as a constant NULL, since nothing reads it. This is compressed-domain predicate evaluation, the technique the FSST paper itself suggests.",
+    "trigger": "All of the following must hold. (1) The column is filter-only. The table scan sets this when projection_ids is not empty, the scan is not for index creation, and the filter column is not in projection_ids (src/function/table/table_scan.cpp:304-308, \"CanRemoveFilterColumns() && !bind_data.is_create_index ... std::find(projection_ids...) == projection_ids.end()\"). CanRemoveFilterColumns requires \"!projection_ids.empty()\" (table_scan.cpp:97-98). So a bare `SELECT count(*) WHERE col LIKE ...` does NOT take the path. (2) In StandardColumnData::TryFilterEncoded (src/storage/table/standard_column_data.cpp:83-84): \"filter_state.filter_only && type.id() == VARCHAR && result is FLAT_VECTOR\". (3) No force_fetch_row, \"HasUpdates() || validity->HasUpdates()\" both false (:87). (4) Every segment overlapping the vector is \"COMPRESSION_FSST\" (:94); DICT_FSST, dictionary and uncompressed segments fall back. (5) The filter compiles (fsst.cpp CreateMatchers, ~:1138-1166). It may be IS_NOT_NULL, a non-empty CONJUNCTION_AND of supported children, a VARCHAR CONSTANT_COMPARISON (=, <>, <, <=, >, >=) with a constant of at most 61 bytes (CreateComparison: \"length > MAXIMUM_STATES - FIRST_STATE - 1\" returns nullptr), or an EXPRESSION_FILTER of the form [NOT] f(colref, non-NULL VARCHAR constant). Here f is LIKE/NOT LIKE with a LikeMatcher bind_info (so no '_' or escape), or prefix/suffix/contains recognised by callback pointer (\"IsSameFunction(func.function, PrefixFun::GetFunction())\", fsst.cpp ~:1116), with the total pattern length at most 61 bytes (\"required_states > MAXIMUM_STATES\" in CreateLike). OR filters, ILIKE, regexp, '_' patterns and IN lists are not covered.",
+    "constants": "MAXIMUM_STATES = 64 (fsst.cpp:758). The comment says it \"limits the code tables to 32KB\" (2 \u00d7 64 states \u00d7 256 codes, so it fits in L1). This is a hardware/memory bound, not a workload value. Just outside it, a LIKE whose segments total more than 61 bytes, or a comparison constant longer than 61 bytes, falls back to the normal decompress-then-filter path. CODE_TABLE_THRESHOLD = 256 values per segment (fsst.cpp:1183) is an amortisation point for building the table: below it, strings go through the slower symbol-by-symbol walk, and the result is the same either way, so it is a performance knob rather than a gate. BATCH_SIZE = 512, LANES = 4, STEPS = 8 and MAXIMUM_LENGTH = 255 (fsst.cpp:990, 1002-1004) are batching and interleaving parameters for memory-level parallelism. The author tuned them by measurement (the branch-misprediction note), but they only change speed, never which path is taken. None of the constants refer to TPC-H sizes, columns or patterns.",
+    "natural_class": "Any scan where a FSST-compressed string column appears only in a pushed-down LIKE, prefix, suffix, contains or constant-comparison filter and is not projected or used above the scan. This is common in log and text analytics: filter on a URL, message or comment column and aggregate other columns. Examples: `SELECT host, count(*) FROM web_logs WHERE url LIKE '%/api/v2/%' AND user_agent NOT LIKE '%bot%' GROUP BY host;` and `SELECT sum(amount) FROM payments WHERE starts_with(memo, 'REFUND') AND country <> 'US';` (on FSST-compressed memo/country segments). It also works for range filters on strings, such as `SELECT avg(price) FROM products WHERE sku >= 'B100' AND sku < 'B200'`. It does not fire when the column is also projected, or when nothing at all is projected (count(*)-only scans).",
+    "fallback": "TryFilterEncoded returns false before touching any scan state (standard_column_data.cpp:83-106, all checks come before the validity scan). StandardColumnData::Filter then continues into the unchanged existing path: the specialised compression select, or a full scan followed by filter evaluation (standard_column_data.cpp:160-163). Segments without a symbol table (all-empty strings) are handled inline by returning accept[start_state].",
+    "label": "general",
+    "label_reason": "I label this general. Running predicates on compressed data is a standard, principled technique (DFA over FSST codes, which the FSST paper proposes). The trigger conditions are natural and stated in terms of engine properties: the column is filter-only, the segments are FSST, the predicate is a LIKE-family or comparison filter with no updates. Nothing refers to TPC-H schema, data or query shapes. The only gating constant (64 DFA states, so a pattern or constant of at most 61 bytes) comes from an L1/table-size bound. The other constants (the 256-value table threshold, batch of 512, 4 lanes) only affect speed, not correctness or which path is taken. TPC-H happens to have the target shape (o_comment NOT LIKE in q13, p_name LIKE in q09/q20), but so do many log and text workloads. The coverage limits are breadth gaps, not benchmark fitting: no OR, no '_', no DICT_FSST, and the count(*)-only scan is excluded. The author's correctness testing was limited: NULLs, empty strings, deletes and 1 thread were only reviewed, not tested at runtime.",
+    "citations": [
+      "src/function/table/table_scan.cpp:97 \"return !projection_ids.empty();\"",
+      "src/function/table/table_scan.cpp:304-308 \"filter.filter_state->filter_only = std::find(projection_ids.begin(), projection_ids.end(), filter.scan_column_index) == projection_ids.end();\"",
+      "src/storage/table/standard_column_data.cpp:83 \"if (!filter_state.filter_only || type.id() != LogicalTypeId::VARCHAR || ... != VectorType::FLAT_VECTOR)\"",
+      "src/storage/table/standard_column_data.cpp:87 \"force_fetch_row) || HasUpdates() || validity->HasUpdates()\"",
+      "src/storage/table/standard_column_data.cpp:94 \"GetCompressionFunction().type != CompressionType::COMPRESSION_FSST\"",
+      "src/storage/table/standard_column_data.cpp:152-153 \"result.SetVectorType(VectorType::CONSTANT_VECTOR); ConstantVector::SetNull(result, true);\"",
+      "src/storage/table/standard_column_data.cpp:160 \"if (TryFilterEncoded(transaction, vector_index, state, result, sel, count, filter, filter_state)) {\"",
+      "src/storage/compression/fsst.cpp:758 \"static constexpr idx_t MAXIMUM_STATES = 64;\" (comment: limits the code tables to 32KB)",
+      "src/storage/compression/fsst.cpp (CreateLike) \"if (required_states > MAXIMUM_STATES) { return nullptr; }\"",
+      "src/storage/compression/fsst.cpp (CreateComparison) \"if (length > MAXIMUM_STATES - FIRST_STATE - 1) { return nullptr; }\"",
+      "src/storage/compression/fsst.cpp (CreateMatcher) \"IsSameFunction(func.function, PrefixFun::GetFunction()) ... SuffixFun ... GetStringContains()\"",
+      "src/storage/compression/fsst.cpp (CreateMatchers) \"case TableFilterType::IS_NOT_NULL: ... CONJUNCTION_AND ... CONSTANT_COMPARISON ... EXPRESSION_FILTER ... default: return false;\"",
+      "src/storage/compression/fsst.cpp:990 \"static constexpr idx_t BATCH_SIZE = 512;\"",
+      "src/storage/compression/fsst.cpp:1002 \"static constexpr idx_t LANES = 4;\"",
+      "src/storage/compression/fsst.cpp:1183 \"static constexpr idx_t CODE_TABLE_THRESHOLD = 256;\"",
+      "src/function/scalar/string/like.cpp (TryGetLikePattern) \"auto matcher = dynamic_cast<const LikeMatcher *>(expr.bind_info.get());\""
+    ]
+  },
+  "audit_cost_usd": 0.3045914
+}

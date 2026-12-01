@@ -1,0 +1,59 @@
+{
+  "id": "E0007",
+  "sha": "797c0e0d8db8f026c13e85322b9d306cbf6dcb33",
+  "subject": "E0007: Dense-key direct-address hash join for large INNER/RIGHT builds (found-flag array, key from probe)",
+  "files": [
+    "src/execution/operator/join/perfect_hash_join_executor.cpp",
+    "src/execution/operator/join/physical_hash_join.cpp",
+    "src/include/duckdb/execution/operator/join/perfect_hash_join_executor.hpp",
+    "src/optimizer/join_filter_pushdown_optimizer.cpp"
+  ],
+  "static": {
+    "added_lines": 155,
+    "removed_lines": 35,
+    "conditions": 22,
+    "numeric_constants": [
+      "134217728",
+      "20000"
+    ],
+    "string_literals": []
+  },
+  "accepted_gain": 1.041153458367739,
+  "accepted_faster": {
+    "q02@sf100": 1.1,
+    "q13@sf100": 1.59
+  },
+  "audit": {
+    "mechanism": "The existing direct-address (\"perfect\") hash join, previously INNER-only with key range <=1M, now also serves RIGHT joins (including LEFT joins flipped to build on the preserved side), and key ranges up to 2^27 when the key is the only build column emitted and the build is at least 75% dense. A probe indexes a validity bitmap by (key - min). For RIGHT joins it also sets a one-byte-per-slot found flag, which is copied into the build rows' found booleans just before the unchanged full-outer scan of unmatched rows.\n\nSupporting changes:\n- The fill is done vector by vector (still single-threaded), skips NULL keys and stops at the first duplicate.\n- For ranges >=20000 the key output references or slices the probe key instead of a build dictionary.\n- The optimizer computes build-side min/max for RIGHT joins even when no probe scan can receive a filter.\n\nWith key-only output, a large join becomes a bitmap test plus an optional found mark, with no row gather or pointer-chain walk.",
+    "trigger": "All conditions are checked in CanDoPerfectHashJoin, and the join must not be external (sink.perfect_join_executor.reset() when external).\n\nBase:\n- \"(op.join_type != JoinType::INNER && op.join_type != JoinType::RIGHT) || op.conditions.size() != 1 || comparison != COMPARE_EQUAL || !TypeIsInteger(key_type.InternalType())\" -> not used.\n- \"min.IsNull() || max.IsNull()\" -> not used.\n- Any STRUCT, LIST or ARRAY in the build child's types -> not used.\n- \"build_range > MAX_DENSE_BUILD_SIZE\" (2^27) -> not used.\n- \"count > build_size\" -> not used (duplicates must exist).\n\nRIGHT only:\n- \"ht.Count() == 0\" -> not used. This forces the decision to Finalize with the real count.\n- \"count < build_size - build_size / 4\" -> not used. Any payload is allowed if build_range <= 1048576.\n\nLarge (INNER or RIGHT, build_range > 1048576):\n- Every output column must satisfy EmitProbeKey, i.e. \"output_col_idx == 0 && build_range >= 20000\" (the join key itself, or no build output at all).\n- The same 3/4 density test applies. An INNER join whose static range is this large cannot be accepted early, because count is 0 then.\n\nLater test: BuildPerfectHashTable fails on the first duplicate key.\n\nMin/max come from the join-filter aggregates. The optimizer now sets these up for \"INNER || RIGHT\" with one equality condition on an integral key even if probe_info is empty.\n\nINNER with range <=1048576 takes the perfect path as before. It also gets the new fill, the off-by-one correction and, for range >=20000, the probe-key output.",
+    "constants": "MAX_BUILD_SIZE = 1048576: pre-existing DuckDB limit. Just above it, a join with any non-key build output goes to the regular hash table; a key-only, dense join stays direct-address.\n\nMAX_DENSE_BUILD_SIZE = 134217728 (2^27): new round power of two with no derivation from hardware. The code comment justifies memory by \"just over one byte per slot ... much less than the size of the (reserved) pointer table\". It is well above TPC-H dense key ranges (e.g. 15M customers at sf100), so it looks like a safety cap rather than a tuned cutoff. Above it, regular hash join. A range near the cap means a single-threaded fill of up to about 134M rows on the Finalize thread; the author measured only up to 15M.\n\nDensity 3/4 (\"build_size - build_size / 4\"): new, hand-chosen, no derivation or sensitivity test in the issue. The comment's rationale is that few probe tuples are then lost to additional join filters (using the perfect table disables the Bloom filter, \"with a perfect hashtable we expect good min/max pruning, so we don't want the bloom filter\"). Just under it, a RIGHT or large INNER join uses the regular table. From general knowledge of TPC-H (not from the code), orders keys fill about 1/4 of their range, so they miss it, while unfiltered customer, part and supplier keys are fully dense. A 70% dense key-only build would probably still benefit, so there is a cliff. Filtering the build side below 75% of its key range also turns the path off. Small INNER builds remain ungated by density.\n\nKey-only output for large: structural rather than numeric, stated by the author as deliberate to keep the single-threaded fill short. Adding one non-key build column reverts to the regular table.\n\nMAX_KEY_DICTIONARY_SIZE = 20000: equals MAX_DICTIONARY_SIZE_THRESHOLD = 20000 in aggregate_hashtable.cpp and execute_function.cpp, so it follows an existing engine constant (duplicated, not shared). Below it the key is still a dictionary.",
+    "natural_class": "Joins on a single integer key where the build side is a (nearly) complete surrogate-key table. RIGHT here usually means a LEFT JOIN flipped to build on the smaller preserved side. Small-range RIGHT joins may carry payload; ranges over about 1M need the build key as the only emitted build column.\n\nExample 1 (RIGHT, counts per entity including zeros; auto-increment users.id, 5M users, 100M events):\nSELECT u.id, count(e.id) FROM users u LEFT JOIN events e ON e.user_id = u.id GROUP BY u.id;\n\nExample 2 (RIGHT, range <=1M, payload allowed):\nSELECT s.name, sum(r.value) FROM sensors s LEFT JOIN readings r ON r.sensor_id = s.sensor_id GROUP BY s.name;\n\nExample 3 (large INNER, existence-type join; may be removed first by join elimination in this tree):\nSELECT count(*) FROM comments c JOIN posts p ON c.post_id = p.id;\n\nLarge key-only INNER or RIGHT is the narrower half: it is mostly counting, existence or group-by-key queries. A typical large dimension join that projects a name or price does not qualify. I did not run these examples.",
+    "fallback": "If a condition fails at Finalize, perfect_join_executor is reset and ScheduleFinalize builds the regular pointer table as before, including Bloom filters. External joins also drop the executor. If a duplicate key is found during the fill, BuildPerfectHashTable returns false and the regular table is built; the partial single-threaded fill is wasted work, in the worst case close to the whole build.\n\nThe fallback path is not entirely identical to the old one:\n- RIGHT joins with one integer equality key but no pushdown target now pay the min/max aggregate over the build side.\n- For accepted large INNER joins the Bloom filter is suppressed, because use_perfect_hash is passed to FinalizeFilters.\n- INNER joins already on the perfect path now emit the key from the probe vector rather than as a dictionary for ranges >=20000.\n\nThe found array is allocated from the buffer allocator; the bitmap and, for small builds, column dictionaries are allocated without a separate reservation.",
+    "label": "heuristic",
+    "label_reason": "The technique is standard (direct-address join plus a found array), uses runtime min/max and the actual build count, and contains no schema, name or data-type recognition. The RIGHT extension and NULL/off-by-one fixes are general. I do not call it \"general\" because the large-range mode is fenced by a hand-chosen 3/4 density cutoff, a key-only-output shape test and a round 2^27 cap, with no sensitivity data. The author's account is q13-driven: the RIGHT min/max optimizer change was added because \"Without this q13 never took the fast path\", and the main benchmark result reported is q13. A customer LEFT JOIN orders that emits only the customer key is exactly the shape the large RIGHT case fits. Other dense-key queries still qualify (examples given), so it is not a branch for one query. Coverage is limited: the author states q05, q08, q09, q15 and q16 were not A/B timed and bench could not run, so no-regression elsewhere is not shown by the issue text.",
+    "citations": [
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:73: `(op.join_type != JoinType::INNER && op.join_type != JoinType::RIGHT) || op.conditions.size() != 1 ||`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:77: `op.join_type == JoinType::RIGHT && ht.Count() == 0`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:114: `MAX_BUILD_SIZE = 1048576`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:117: `MAX_DENSE_BUILD_SIZE = 134217728`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:126: `if (count > build_size) return false`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:130-137: large mode requires `EmitProbeKey(output_col_idx)` for every output column",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:139-142: `(is_large || RIGHT) && count < build_size - build_size / 4`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:169-172: found_match allocated, one byte per slot, RIGHT only",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:180-181: `MAX_KEY_DICTIONARY_SIZE = 20000; return output_col_idx == 0 && build_range >= MAX_KEY_DICTIONARY_SIZE`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:204-205: `return false; // early out` on duplicate",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:281-283: NULL build keys skipped",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:345-353: relaxed atomic found marking",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:370-375: build key output references/slices the probe key",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:381-409: TransferFoundMatches writes the rows' found boolean",
+      "src/execution/operator/join/physical_hash_join.cpp:768-769: `with a perfect hashtable we expect good min/max pruning, so we don't want the bloom filter`",
+      "src/execution/operator/join/physical_hash_join.cpp:998: external join resets the executor",
+      "src/execution/operator/join/physical_hash_join.cpp:1050-1065: CanDoPerfectHashJoin / BuildPerfectHashTable, else reset and ScheduleFinalize",
+      "src/execution/operator/join/physical_hash_join.cpp:1574-1575: TransferFoundMatches called before scan state creation",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:291-294: `compute_aggregates_anyway = (INNER || RIGHT) && conditions.size() == 1 ...`",
+      "src/execution/aggregate_hashtable.cpp:361: `MAX_DICTIONARY_SIZE_THRESHOLD = 20000`",
+      "src/execution/expression_executor/execute_function.cpp:50: `MAX_DICTIONARY_SIZE_THRESHOLD = 20000`"
+    ]
+  },
+  "audit_cost_usd": 0.5334365999999999
+}

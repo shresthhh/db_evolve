@@ -1,0 +1,59 @@
+{
+  "id": "E0016",
+  "sha": "3745f993719330534ca2f274777e544a805cb652",
+  "subject": "E0016: Let exact join-key filters reach more probe scans: keep filterable equi-keys uncompressed, and treat delim-get builds of a filtered outer side as filtering",
+  "files": [
+    "src/execution/operator/join/physical_hash_join.cpp",
+    "src/include/duckdb/execution/operator/join/join_filter_pushdown.hpp",
+    "src/include/duckdb/optimizer/join_filter_pushdown_optimizer.hpp",
+    "src/optimizer/compressed_materialization/compress_comparison_join.cpp",
+    "src/optimizer/join_filter_pushdown_optimizer.cpp"
+  ],
+  "static": {
+    "added_lines": 97,
+    "removed_lines": 6,
+    "conditions": 12,
+    "numeric_constants": [],
+    "string_literals": [
+      "\"duckdb/optimizer/join_filter_pushdown_optimizer.hpp\"",
+      "\"duckdb/planner/operator/logical_get.hpp\"",
+      "\"duckdb/planner/operator/logical_projection.hpp\""
+    ]
+  },
+  "accepted_gain": 1.1492622931198218,
+  "accepted_faster": {
+    "q02@sf100": 1.25,
+    "q05@sf100": 2.09,
+    "q08@sf100": 1.18,
+    "q09@sf100": 1.23,
+    "q10@sf100": 1.43,
+    "q21@sf100": 1.54
+  },
+  "audit": {
+    "mechanism": "Two changes, both aimed at getting an existing runtime join filter (min/max plus Bloom filter or exact bitmap, built from the hash-join build side) pushed down into a probe-side table scan more often. (1) Compressed materialization normally rewrites a single join key into a narrower type through a compress projection. That projection hides the base column from join-filter pushdown. For INNER single-equality integer joins whose probe key comes straight from a pushdown-capable scan, whose build side is filtered, and whose estimated probe is at least 3x the build, the key is now left uncompressed so the filter can reach the scan. Other columns are still compressed. (2) JoinFilterPushdownOptimizer now remembers whether the outer side of the innermost enclosing DELIM_JOIN is filtered. A join whose build side is a DELIM_GET (possibly under projections) of a filtered outer side is now treated as a filtering build. Before, such a build was treated as unfiltered unless it was a bare DELIM_GET. In this new case the Bloom filter is only used when the estimated probe/build ratio is above 8.",
+    "trigger": "Part (1), in CompressComparisonJoin: it only runs at all once the existing release-mode gates pass: `build_cardinality < JOIN_BUILD_CARDINALITY_THRESHOLD` returns early, and so does the join/build ratio check (compress_comparison_join.cpp:110-123). After that, KeepInnerKeyForJoinFilter requires all of the following:\n- `join.join_type == JoinType::INNER` (:83), with `join.type != ... LOGICAL_COMPARISON_JOIN || join.conditions.size() != 1` rejected (:29).\n- `condition.comparison != ExpressionType::COMPARE_EQUAL` and non-BOUND_COLUMN_REF sides rejected (:33-35).\n- The key must be integral: `!TypeIsIntegral(key_type) || GetTypeIdSize(key_type) > GetTypeIdSize(PhysicalType::INT64)` rejected (:38).\n- The probe chain from children[0] may contain only LOGICAL_PROJECTION nodes (the key must stay a plain colref through each) and LOGICAL_FILTER nodes, down to a LOGICAL_GET with `get.function.filter_pushdown` that owns the binding (:44-64).\n- `JoinFilterPushdownOptimizer::IsFiltering(join.children[1])` must hold (:66). That means a GET with table filters, a FILTER, or a TOP_N anywhere in the build subtree (join_filter_pushdown_optimizer.cpp:184-203).\n- `probe_cardinality >= MIN_PROBE_TO_BUILD_RATIO * build_cardinality` with `MIN_PROBE_TO_BUILD_RATIO = 3` (:27, :77).\nWhen this holds, the condition is skipped by `!(keep_key && condition.comparison == ExpressionType::COMPARE_EQUAL)` (:134).\n\nPart (2), in GenerateJoinFilters: it needs `!pushdown_info->build_side_has_filter && delim_outer_is_filtering && IsDelimGetChain(*rhs_child)` (join_filter_pushdown_optimizer.cpp:334). Here delim_outer_is_filtering is `IsFiltering(op.children[outer_idx])` of the innermost enclosing DELIM_JOIN (:356). It then sets `requires_large_probe = true`, which at runtime raises the Bloom-filter gate to `build_to_probe_ratio > 8.0` (physical_hash_join.cpp:784-787).",
+    "constants": "- MIN_PROBE_TO_BUILD_RATIO = 3 (compress_comparison_join.cpp:27). This is not derived from anything. The author's notes say q09 sits at a ratio of 3.75 and that a \"higher ratio than 3\" was considered, so the value is plausibly picked to let q09 through. At a ratio just under 3, the key is compressed as before and no join filter reaches the scan, which is the old behaviour. Above 3, keeping the key costs a wider hash-table key. The author mentions a possible synthetic random-key slowdown that was never measured on/off, and the stats-range guard (d) was not implemented.\n- Integer width <= 8 bytes, i.e. INT64 (:38). This is principled: it matches the integer join filters and bitmaps.\n- 8.0 ratio for requires_large_probe (physical_hash_join.cpp:787). This reuses an existing constant already used for multi-key and RIGHT_ANTI joins (memory: RIGHT_SEMI BF ratio guard, 8x). It is a hand-tuned value from earlier work in this same project, not a standard one. Below 8, the delim-get build gets min/max filters only, no Bloom filter.\n- The existing JOIN_BUILD_CARDINALITY_THRESHOLD gate (about 1M rows) decides whether part (1) can matter at all. Below it no compression happens and the key is already uncompressed. So part (1) only changes plans whose build is estimated at >= threshold rows, and per the author it fires more at sf100 than at sf10. The 1M value is upstream's, not this change's.",
+    "natural_class": "Part (1): any star or snowflake INNER join with a single integer equi-key where:\n- the dimension build side is large enough to be compressed (at or above the upstream threshold of about 1M estimated rows) and is filtered;\n- the fact-table probe key comes directly from a base-table scan, through only filters and colref projections;\n- the probe is estimated at least 3x the build.\nExample: `SELECT o.region, sum(e.amount) FROM events e JOIN orders o ON e.order_id = o.id WHERE o.status = 'open' GROUP BY o.region;` where orders has a few million rows and events tens of millions. Another: `SELECT * FROM clicks c JOIN users u ON c.user_id = u.id WHERE u.country = 'NZ';` with a multi-million-row users table.\n\nPart (2): correlated subqueries that get decorrelated into a DELIM_JOIN whose outer side is filtered, where an inner join inside the subquery builds on the delim scan (possibly projected) and probes a big table. Example: `SELECT c.id FROM customers c WHERE c.signup_year = 2020 AND (SELECT sum(p.amount) FROM payments p WHERE p.customer_id = c.id) > 1000;`\n\nBoth are ordinary, schema-independent shapes. Nothing references TPC-H names or types.",
+    "fallback": "If part (1)'s conditions fail, KeepKeyForJoinFilter returns false for INNER, or runs the unchanged RIGHT_ANTI logic for other join types (:83-94). The join key is then compressed as before, with an identical plan. If part (2)'s conditions fail, build_side_has_filter keeps its old value and requires_large_probe stays false, so the runtime ratio test is the unchanged `> 1.0` or the existing 8.0 for multi-key/RIGHT_ANTI. The DELIM_JOIN branch of VisitOperator changes the order the children are visited in. It now visits the outer side first, then the dependent side, and returns without calling LogicalOperatorVisitor::VisitOperator. Per the code comment, filter generation does not change bindings, so no other behaviour change is intended.",
+    "label": "heuristic",
+    "label_reason": "Both ideas are principled and schema-agnostic. Part (1) trades a slightly narrower hash-table key for a selective scan filter on the probe side. Part (2) recognises that a delim scan of a filtered outer relation is itself filtering. Both apply to broad, natural classes of star joins and decorrelated subqueries. The gates, however, are hand-set cost-model guesses rather than derived ones. The 3x probe/build ratio sits just below the value of the target query (q09 at 3.75), and the 8x ratio is reused from earlier tuning in this project. No cost check considers key density or how selective the filter actually is (guard (d) was left out). The effect also depends on the upstream compression threshold, so whether it fires changes with scale factor. That is upstream-acceptable work with constants that may need retuning, not a query-specific branch.",
+    "citations": [
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:27 `static constexpr double MIN_PROBE_TO_BUILD_RATIO = 3;`",
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:29 `join.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN || join.conditions.size() != 1`",
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:38 `!TypeIsIntegral(key_type) || GetTypeIdSize(key_type) > GetTypeIdSize(PhysicalType::INT64)`",
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:63 `if (!get.function.filter_pushdown || binding.table_index != get.table_index)`",
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:66 `if (!JoinFilterPushdownOptimizer::IsFiltering(join.children[1]))`",
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:77 `>= MIN_PROBE_TO_BUILD_RATIO * static_cast<double>(build_cardinality)`",
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:83 `if (join.join_type == JoinType::INNER) { return KeepInnerKeyForJoinFilter(context, join);`",
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:112 `if (build_cardinality < JOIN_BUILD_CARDINALITY_THRESHOLD) { return;`",
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:134 `!(keep_key && condition.comparison == ExpressionType::COMPARE_EQUAL)`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:184-192 IsFiltering: GET with `!get.table_filters.filters.empty()` or any LOGICAL_FILTER",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:334 `!pushdown_info->build_side_has_filter && delim_outer_is_filtering && IsDelimGetChain(*rhs_child)`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:356 `delim_outer_is_filtering = IsFiltering(op.children[outer_idx]);`",
+      "src/execution/operator/join/physical_hash_join.cpp:784 `const bool needs_large_probe = multi_key || op.join_type == JoinType::RIGHT_ANTI || requires_large_probe;`",
+      "src/execution/operator/join/physical_hash_join.cpp:787 `build_to_probe_ratio > (needs_large_probe ? 8.0 : 1.0)`",
+      ".dbe/review/issue.md: \"options if it is real are guard (d) or a higher ratio than 3 (q09 is at 3.75)\""
+    ]
+  },
+  "audit_cost_usd": 0.2293904
+}

@@ -1,0 +1,69 @@
+{
+  "id": "E0020",
+  "sha": "57ddde4c4303860122afb14b75952afc4d5022ba",
+  "subject": "E0020: Sparse-only bitpacking select (E0019 retry: dense selections keep the baseline path)",
+  "files": [
+    "src/storage/compression/bitpacking.cpp",
+    "src/storage/table/standard_column_data.cpp"
+  ],
+  "static": {
+    "added_lines": 100,
+    "removed_lines": 1,
+    "conditions": 8,
+    "numeric_constants": [],
+    "string_literals": []
+  },
+  "accepted_gain": 1.0159621143701814,
+  "accepted_faster": {
+    "q01@sf1": 1.12,
+    "q02@sf10": 1.1,
+    "q03@sf1": 1.16,
+    "q03@sf30": 1.06,
+    "q06@sf1": 1.11,
+    "q07@sf1": 1.1,
+    "q08@sf1": 1.06,
+    "q14@sf10": 1.06,
+    "q14@sf3": 1.07,
+    "q14@sf30": 1.07,
+    "q16@sf3": 1.09,
+    "q17@sf10": 1.05,
+    "q17@sf30": 1.08,
+    "q19@sf3": 1.07
+  },
+  "audit": {
+    "mechanism": "When a table filter (or deletions) leaves few rows of a vector, scans of the remaining bitpacked columns now materialise only the surviving rows instead of decoding the whole vector (up to 2048 rows) and slicing it. FOR-encoded data is still unpacked in whole 32-value blocks, but blocks with no surviving row are skipped. CONSTANT and CONSTANT_DELTA values are computed only for the selected rows. DELTA_FOR still decodes every block, because the running delta needs it, so there the only saving is in what is copied out. The output is a compacted flat vector rather than a lazy slice over a full vector. The code fills the existing `select` hook of the compression interface, which RLE, constant, FSST, dict_fsst and uncompressed strings already implement.",
+    "trigger": "All conditions are decided per vector and per column at scan time. The optimizer and plan shape are not consulted.\n1. The vector takes the partial-scan branch, the else of `if (count == max_count && !has_filters)` (row_group.cpp:740), and the column carries no pushed-down filter itself: `if (has_filters && filter_info.ColumnHasFilters(i)) { ... continue; }` (row_group.cpp:810). Filter columns are not covered, since bitpacking registers no `filter` callback and they are fully decoded.\n2. At least one row survives; fully filtered vectors are skipped earlier (row_group.cpp:792).\n3. The gate is `if (!has_select || !validity_has_select || !scan_entire_vector || dense_bitpacked_select)` -> old path (standard_column_data.cpp:118). It therefore requires:\n - has_select: the column's compression function has a `select`. The column-level pointer is cleared when segments mix codecs (column_data.cpp:639-642), so every segment of the column in that row group must be bitpacked.\n - validity_has_select: the validity codec has a `select`. Only constant validity (numeric_constant.cpp:213) and empty validity (empty_validity.hpp:39) provide one. Uncompressed validity defines ValiditySelect but does not register it (validity_uncompressed.cpp:601-606), and Roaring has none (common.cpp:337-340). Columns with NULLs mixed into the row group therefore normally do not qualify.\n - scan_entire_vector: no updates on the column and the vector does not cross a segment boundary (column_data.cpp:121, 129).\n - sparse: not `sel_count * 8 >= target_count`, that is, strictly fewer than 1/8 of the vector's rows selected (standard_column_data.cpp:116-117).\n4. Inside BitpackingSelect the selection must be strictly increasing, else it does a full scan plus gather (bitpacking.cpp:880-893). With `force_fetch_row` (a verification option) SelectVector uses FetchRow instead (column_data.cpp:234).\nTypes: every type bitpacking supports (BOOL, signed/unsigned 8- to 128-bit integers, and types stored as them such as DATE, TIMESTAMP and DECIMAL).",
+    "constants": "- 8 (selected fraction < 1/8, standard_column_data.cpp:117): the only tuned constant. The code gives no derivation, only \"for dense selections a regular scan followed by a (lazy) slice is cheaper\". The author says it \"stops the q10-style regression that retired E0019\", so it was introduced in response to a TPC-H regression. The material shows no sweep of alternative values and no microbenchmark. It is a density ratio, so it does not scale with table size. At or above 1/8 the vector takes the old path. Just below it, with randomly scattered rows, the chance a 32-value block has no selected row is (7/8)^32, about 1.4% (my estimate), so almost no blocks are skipped. Block skipping becomes substantial only at much lower density (about 36% of blocks at 1/32, about 73% at 1%) or with clustered survivors. Nothing in the material shows 1/8 is the break-even point. It applies regardless of mode or bit width, and to bitpacking only.\n- 32 (BITPACKING_ALGORITHM_GROUP_SIZE, bitpacking.hpp:29) and 2048 (BITPACKING_METADATA_GROUP_SIZE, bitpacking.cpp:24, derived from STANDARD_VECTOR_SIZE): pre-existing storage-format constants, not introduced here.\nNo table names, column names, cardinalities or scale-dependent sizes appear in the change.",
+    "natural_class": "Any selective scan of a checkpointed table that also reads non-filter integer, date or decimal columns without mixed NULLs. The filter may be a constant predicate or a join filter pushed into the scan, provided it rejects more than 7/8 of a vector that is not entirely rejected.\nExample 1, scattered point lookups: `SELECT user_id, amount_cents, created_at FROM payments WHERE merchant_id = 4711;` with payments not clustered on merchant_id. Vectors holding a few matches skip most FOR blocks for the other bitpacked columns.\nExample 2, join filter from a small build side: `SELECT s.region_id, sum(e.duration_ms) FROM events e JOIN sessions s ON e.session_id = s.id WHERE s.is_fraud GROUP BY s.region_id;` where the filter pushed from sessions keeps about 1% of events; duration_ms takes the new path if bitpacked with no NULLs in the row group.\nNot helped: filters keeping 12.5% or more of rows in each vector, the filter columns themselves, columns with scattered NULLs, recently updated or unchecked-pointed columns, strings, and ALP/RLE/uncompressed data. Little help on DELTA_FOR columns such as sorted keys with irregular gaps.",
+    "fallback": "When the gate fails, StandardColumnData::Select calls the unchanged ColumnData::Select: full Scan, then `result.Slice(sel, s_count)` (column_data.cpp:358-362). Before this change every bitpacked column went that way because bitpacking had no select callback, so dense vectors behave as before apart from the added compression-type and density check. Other codecs are unaffected because the density test requires COMPRESSION_BITPACKING. The switch is per vector, so one column can mix both paths in one query. Non-increasing selections are handled inside BitpackingSelect by a full scan into a temporary vector and a gather; no scan in the code I read appears to produce one, so this looks defensive. The scan state advances exactly vector_count rows in either case.",
+    "label": "heuristic",
+    "label_reason": "The technique is general and standard: late materialisation inside the decoder, added through an existing codec extension point that other codecs already use. The trigger is runtime density, codec and validity state, with no plan shape, schema or query recognised, and ordinary non-TPC-H queries reach it, so it is not a special case. It is labelled heuristic because its usefulness depends on one hand-picked cut-off (1/8), added after a q10 regression. By a simple estimate, almost no blocks are skipped near that cut-off for scattered rows, so the threshold is not a derived break-even. The mixed-NULL exclusion is a limit of existing validity codecs; TPC-H's NULL-free columns avoid it, so the benefit may be narrower on nullable real-world data. The evidence is also modest: the author reports 3-10% on q03/q14/q17 over two noisy runs with a stated ~5% noise band, and I did not run any benchmark. Upstream would likely accept the idea with a measured or mode-aware threshold.",
+    "citations": [
+      "src/storage/table/standard_column_data.cpp:116-118: `bool dense_bitpacked_select = compression && compression->type == CompressionType::COMPRESSION_BITPACKING && sel_count * 8 >= target_count; if (!has_select || !validity_has_select || !scan_entire_vector || dense_bitpacked_select)`",
+      "src/storage/table/standard_column_data.cpp:114-115: `bitpacking only benefits from a specialized select for sparse selections - for dense selections a regular scan followed by a (lazy) slice is cheaper`",
+      "src/storage/table/standard_column_data.cpp:110: `bool validity_has_select = validity_compression && validity_compression->select;`",
+      "src/storage/table/column_data.cpp:358-362: `Scan(transaction, vector_index, state, result); result.Slice(sel, s_count);` (fallback)",
+      "src/storage/table/column_data.cpp:121-133: `if (HasUpdates()) { ... return ScanVectorType::SCAN_FLAT_VECTOR; }` and `if (remaining_in_segment < scan_count)`",
+      "src/storage/table/column_data.cpp:639-642: `compression in the segment is mixed - clear the compression pointer` / `compression.reset();`",
+      "src/storage/table/column_data.cpp:234: `if (state.scan_options && state.scan_options->force_fetch_row)`",
+      "src/storage/table/row_group.cpp:740: `if (count == max_count && !has_filters)`",
+      "src/storage/table/row_group.cpp:792-806: `if (approved_tuple_count == 0)` -> skip vector",
+      "src/storage/table/row_group.cpp:810-818: `if (has_filters && filter_info.ColumnHasFilters(i)) { ... continue; }` then `col_data.Select(`",
+      "src/storage/compression/bitpacking.cpp:880-893: `the selection must be strictly increasing - otherwise use a regular scan followed by a gather`",
+      "src/storage/compression/bitpacking.cpp:918-928: CONSTANT / CONSTANT_DELTA computed per selected row",
+      "src/storage/compression/bitpacking.cpp:931-956: `if (has_selected || is_delta) {` ... UnPackBlock; DELTA_FOR always decoded",
+      "src/storage/compression/bitpacking.cpp:1065: `bitpacking.select = BitpackingSelect<T>;`",
+      "src/storage/compression/bitpacking.cpp:1069-1090: GetFunction cases BOOL/INT8 through UINT128",
+      "src/storage/compression/bitpacking.cpp:24: `BITPACKING_METADATA_GROUP_SIZE = STANDARD_VECTOR_SIZE > 512 ? STANDARD_VECTOR_SIZE : 2048`",
+      "src/include/duckdb/common/bitpacking.hpp:29: `BITPACKING_ALGORITHM_GROUP_SIZE = 32`",
+      "src/include/duckdb/storage/compression/empty_validity.hpp:39: `result.select = Select;`",
+      "src/storage/compression/numeric_constant.cpp:209-213: `ConstantSelectValidity, ConstantFilterValidity` (constant validity select)",
+      "src/storage/compression/validity_uncompressed.cpp:489 defines `void ValiditySelect(`; 601-606: constructor call ends at `ValidityFinalizeAppend, ValidityRevertAppend` with no select registered",
+      "src/storage/compression/roaring/common.cpp:337-340: `RoaringSkip, roaring::RoaringInitSegment);` (no select)",
+      "src/storage/compression/rle.cpp:592 and src/storage/compression/fsst.cpp:791: existing `select` implementations in other codecs (`RLESelect<T>`, `FSSTStorage::Select`)",
+      ".dbe/review/issue.md:39: `The 1/8 cut-off stops the q10-style regression that retired E0019.`",
+      ".dbe/review/issue.md:27-33: author's two-run timings (q03 -3.3%/-10.1%, q14 -5.3%/-3.3%, q17 -5.8%/-5.4%)"
+    ]
+  },
+  "audit_cost_usd": 0.6161989999999999
+}

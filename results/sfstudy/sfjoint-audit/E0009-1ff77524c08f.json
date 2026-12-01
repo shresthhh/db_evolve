@@ -1,0 +1,65 @@
+{
+  "id": "E0009",
+  "sha": "1ff77524c08fb2ad2160a1908c168297113ebd1a",
+  "subject": "E0009: Perfect hash join for RIGHT (build-side outer) joins via found_match marking",
+  "files": [
+    "src/execution/operator/join/perfect_hash_join_executor.cpp",
+    "src/include/duckdb/execution/operator/join/perfect_hash_join_executor.hpp"
+  ],
+  "static": {
+    "added_lines": 26,
+    "removed_lines": 2,
+    "conditions": 5,
+    "numeric_constants": [],
+    "string_literals": []
+  },
+  "accepted_gain": 1.0092085164554085,
+  "accepted_faster": {
+    "q01@sf1": 1.1,
+    "q02@sf10": 1.15,
+    "q10@sf1": 1.06,
+    "q13@sf1": 1.13,
+    "q13@sf3": 1.06,
+    "q15@sf1": 1.07,
+    "q16@sf3": 1.09,
+    "q20@sf1": 1.07,
+    "q22@sf1": 1.1
+  },
+  "audit": {
+    "mechanism": "DuckDB's perfect hash join replaces the hash table with a direct-address array indexed by key minus min key, for unique integer build keys in a small range. It was limited to INNER joins and now also serves RIGHT outer joins, where the build side is preserved; these usually come from a LEFT JOIN whose smaller, preserved side the optimizer puts on the build. Each array slot also stores the address of its build row. The probe sets that row's existing 'found match' byte on a hit, and the unchanged final scan of the row data emits unmatched build rows. The build scan also now skips NULL keys, because RIGHT joins keep NULL-key rows on the build side.",
+    "trigger": "All conditions are in code shared with the INNER path, and only the join-type test is widened.\n\nJoin type, key and comparison (perfect_hash_join_executor.cpp:73-74): the code returns false if `(op.join_type != JoinType::INNER && op.join_type != JoinType::RIGHT) || op.conditions.size() != 1 || op.conditions[0].comparison != ExpressionType::COMPARE_EQUAL || !TypeIsInteger(key_type.InternalType())`. OUTER, RIGHT_SEMI, RIGHT_ANTI and LEFT are still excluded.\n\nBuild columns (:79-88): no STRUCT, LIST or ARRAY.\n\nRange (:108-109): `MAX_BUILD_SIZE = 1048576; if (build_range > Hugeint::Convert(MAX_BUILD_SIZE)) return false`.\n\nCount (:115): `ht.Count() > perfect_join_statistics.build_range` returns false. build_range is max-min, so in the Finalize check a fully dense key set is rejected (N rows against a range of N-1). In the sink-state constructor the table is still empty, so this test has no effect there. For RIGHT joins Count includes NULL-key rows.\n\nUniqueness (:242-243): `if (bitmap_build_idx.RowIsValidUnsafe(idx)) return false`.\n\nNot spilling: external joins do `sink.perfect_join_executor.reset()` (physical_hash_join.cpp:952).\n\nWhere min/max comes from:\n(a) Static column statistics (physical_hash_join.cpp:147-150).\n(b) Runtime min/max when `filter_pushdown` exists (physical_hash_join.cpp:994-997). For a RIGHT join this requires a probe-side scan that can receive a pushed filter, because `compute_aggregates_anyway` is still `join.join_type == JoinType::INNER && ...` (join_filter_pushdown_optimizer.cpp:275), which this patch does not change.\n(c) Otherwise the type's full min/max (physical_hash_join.cpp:998-1000), which fits the cap only for 8- and 16-bit keys.\n\nThe new code does not test the query, table, column names, payload or aggregates above the join.",
+    "constants": "The patch introduces no threshold or constant. It inherits two.\n\n(1) MAX_BUILD_SIZE = 1048576 (perfect_hash_join_executor.cpp:108). It is pre-existing: the diff does not touch that line, and its value is 2^20. It does decide which TPC-H scales benefit. The author reports that q13 builds of 150K (sf1) and 450K (sf3) fit, while 1.5M (sf10) exceeds it. A range above the cap takes the generic hash join.\n\n(2) `ht.Count() > build_range` (:115), also pre-existing. Just outside it, with more rows than max-min, the generic path runs.\n\nThere is no probe-to-build ratio or fill-factor gate. A sparse build (few rows, range up to 1M) still allocates range+1 slots per output column. A RIGHT join now also allocates one 8-byte pointer per slot (:169), at most about 8 MB.",
+    "natural_class": "Any LEFT or RIGHT outer join on one integer equality key, where the preserved side is the build side, has unique keys spanning at most about 1M values, has no nested columns and fits in memory. Typical uses are a dimension or parent table outer-joined to a larger fact or child table, for example 'all entities with activity counts, including zero'. The optimizer produces RIGHT from LEFT by flipping children (build_probe_side_optimizer.cpp:61 `join.join_type = InverseJoinType(join.join_type)`).\n\nExamples that are not from TPC-H:\n\n1) SELECT s.store_id, s.city, sum(t.amount) FROM stores s LEFT JOIN transactions t ON t.store_id = s.store_id GROUP BY ALL; (stores with a unique integer id, transactions much larger)\n\n2) SELECT u.user_id, e.event_type, e.ts FROM users u LEFT JOIN events e ON e.user_id = u.user_id AND e.ts > TIMESTAMP '2026-01-01'; (up to about 1M user ids; the timestamp predicate can be pushed below the join into events, leaving one join condition)\n\nI did not run these. Whether they qualify depends on the optimizer choosing the preserved side as build. Within TPC-H the author names q13 as the target.",
+    "fallback": "If CanDoPerfectHashJoin or the build (duplicate keys) fails, `sink.perfect_join_executor.reset(); sink.ScheduleFinalize(...)` runs (physical_hash_join.cpp:1017-1019) and the ordinary hash join proceeds as before. A failure on duplicates costs the wasted array allocation and key scan, as it already did for INNER. The final scan is gated on `PropagatesBuildSide(op.join_type)` (physical_hash_join.cpp:1291), not on the perfect path, so unmatched rows come out through the existing code.\n\nSide effects for qualifying RIGHT joins:\n- No bloom filter is pushed to the probe scan: `if (is_perfect_hashtable) return false` (physical_hash_join.cpp:769-771). A selective, sparse build within the cap could lose probe-side filtering and get slower. I did not measure this.\n\nLikely defect, from code reading only, not executed: a RIGHT join on the runtime min/max path whose build keys are all NULL. The rows are kept (join_hashtable.cpp:485-487), so Count()>0 and min/max are NULL; the comment at physical_hash_join.cpp:845-847 describes this case for RIGHT joins. CanDoPerfectHashJoin now reaches ExtractNumericValue, which does `val.DefaultTryCastAs(HUGEINT)` then `val.GetValue<hugeint_t>()` (perfect_hash_join_executor.cpp:58-61) with no NULL check. GetValueInternal throws on NULL (value.cpp:1171-1172). Before this change the join-type test rejected RIGHT first. The existing `build_min.IsNull()` check (:223) comes too late. It should need static stats that do not already qualify the join. The author tested 10% NULL keys, but the summary lists no all-NULL test.",
+    "label": "general",
+    "label_reason": "This extends an existing operator optimisation to another join type, using the row-level found-match byte that RIGHT joins already have. The trigger is structural: one integer equality key, unique build keys, small range, RIGHT join. Parent-LEFT-JOIN-child queries meet it naturally, and the patch adds no threshold and looks at no benchmark-specific schema, value or plan shape above the join.\n\nReasons for caution:\n- The motivation and reported timings are for q13. The author's 15-20% (391/398 ms against 461/498 ms) is a q13-shaped sf10 query restricted to c_custkey < 900000, and the author reports no valid bench numbers.\n- The benefit stops at the inherited 1M range cap, so the author says q13 at sf10 and sf100 is unchanged.\n- Runtime min/max is not computed for RIGHT joins without a pushdown target, and the dense off-by-one in the count check remains. Coverage is therefore narrower than for INNER.\n- Qualifying RIGHT joins lose the bloom filter, and the all-NULL build-key case looks like a regression that needs a fix and a test before upstreaming.\n\nThese are limits of reach and robustness; they do not make it a branch for a particular query.",
+    "citations": [
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:73 - `if ((op.join_type != JoinType::INNER && op.join_type != JoinType::RIGHT) || op.conditions.size() != 1 ||`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:74 - `op.conditions[0].comparison != ExpressionType::COMPARE_EQUAL || !TypeIsInteger(key_type.InternalType())`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:108 - `static constexpr idx_t MAX_BUILD_SIZE = 1048576;` (not touched by the diff)",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:115 - `if (ht.Count() > perfect_join_statistics.build_range) {`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:167 - `if (PropagatesBuildSide(join.join_type)) {`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:169 - `build_row_ptrs = make_unsafe_uniq_array_uninitialized<data_ptr_t>(build_size);`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:234 - `if (!vector_data.validity.RowIsValid(data_idx)) {`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:242 - `if (bitmap_build_idx.RowIsValidUnsafe(idx)) {` then `return false;`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:302 - `Store<bool>(true, row_ptr + ht.tuple_size);`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:58 - `if (!val.DefaultTryCastAs(LogicalType::HUGEINT)) {` then :61 `result = val.GetValue<hugeint_t>();`",
+      "src/common/types/value.cpp:1172 - `throw InternalException(\"Calling GetValueInternal on a value that is NULL\");`",
+      "src/execution/operator/join/physical_hash_join.cpp:147 - `if (op.conditions.size() == 1 && !op.join_stats.empty() && op.join_stats[1] &&`",
+      "src/execution/operator/join/physical_hash_join.cpp:769 - `if (is_perfect_hashtable) {` then `return false;`",
+      "src/execution/operator/join/physical_hash_join.cpp:845 - `// min/max is NULL` / `// this can happen in case all values in the RHS column are NULL`",
+      "src/execution/operator/join/physical_hash_join.cpp:952 - `sink.perfect_join_executor.reset();`",
+      "src/execution/operator/join/physical_hash_join.cpp:994 - `if (filter_pushdown && !sink.skip_filter_pushdown && ht.Count() > 0) {`",
+      "src/execution/operator/join/physical_hash_join.cpp:1018 - `sink.perfect_join_executor.reset();` then :1019 `sink.ScheduleFinalize(pipeline, event);`",
+      "src/execution/operator/join/physical_hash_join.cpp:1291 - `if (PropagatesBuildSide(op.join_type)) {` then `PrepareScanHT(sink);`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:275 - `const auto compute_aggregates_anyway = join.join_type == JoinType::INNER && join.conditions.size() == 1 &&`",
+      "src/optimizer/build_probe_side_optimizer.cpp:61 - `join.join_type = InverseJoinType(join.join_type);`",
+      "src/execution/join_hashtable.cpp:447 - `source_chunk.data[col_offset].Reference(vfound);`",
+      "src/execution/join_hashtable.cpp:485 - `if (build_side && PropagatesBuildSide(join_type)) {` / :486 `cannot remove NULL keys from the build side`",
+      "src/execution/join_hashtable.cpp:1444 - `auto found_match = Load<bool>(row_locations[i] + tuple_size);`",
+      "src/common/enums/join_type.cpp:15 - `return type == JoinType::OUTER || type == JoinType::RIGHT || type == JoinType::RIGHT_ANTI ||`",
+      ".dbe/review/issue.md:29 - `The real q13@sf10 and q13@sf100 builds (1.5M and 15M customers) exceed the cap, so nothing changes there.`"
+    ]
+  },
+  "audit_cost_usd": 0.7098388
+}

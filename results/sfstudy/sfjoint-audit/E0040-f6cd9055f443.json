@@ -1,0 +1,71 @@
+{
+  "id": "E0040",
+  "sha": "f6cd9055f443f1f4f07976bbba5bb4a89475b41d",
+  "subject": "E0040: Negated substring-match selectivity 0.95 (NOT LIKE '%x%' / NOT contains)",
+  "files": [
+    "src/optimizer/join_order/relation_statistics_helper.cpp"
+  ],
+  "static": {
+    "added_lines": 41,
+    "removed_lines": 2,
+    "conditions": 7,
+    "numeric_constants": [
+      "1.0"
+    ],
+    "string_literals": [
+      "\"!~~\"",
+      "\"!~~*\"",
+      "\"not_ilike_escape\"",
+      "\"not_like_escape\""
+    ]
+  },
+  "accepted_gain": 1.0134030705226171,
+  "accepted_faster": {
+    "q10@sf1": 1.06,
+    "q13@sf1": 1.12,
+    "q13@sf3": 1.27,
+    "q14@sf3": 1.08,
+    "q18@sf1": 1.06,
+    "q22@sf1": 1.27
+  },
+  "audit": {
+    "mechanism": "The optimizer now guesses that a negated substring predicate on a base-table scan (NOT LIKE '%x%', NOT contains(col,'x')) keeps 95% of rows, where it previously used the engine's catch-all guess of 20%. The scan estimator starts its 'most selective filter' minimum at 1.0 instead of 0.2, so an estimate above 0.2 can now survive. Nothing in the executor or in result semantics changes. The gain comes only from downstream decisions that read cardinalities. In the reported TPC-H case, the larger estimate passes the row-density guard of an existing perfect-hash aggregate, so GROUP BY c_custkey switches from HASH_GROUP_BY to PERFECT_HASH_GROUP_BY. That switch and the ~7.5% timing are the author's report (issue.md); I checked the code paths but ran no query.",
+    "trigger": "All conditions are in src/optimizer/join_order/relation_statistics_helper.cpp.\n(1) The predicate is a table filter already pushed into a LogicalGet: `if (!get.table_filters.filters.empty())` (222). As an EXPRESSION_FILTER it must refer to one column, and the scan must support expression pushdown: `if (!get.function.pushdown_expression)` (filter_combiner.cpp:382). In src/ this is set for native DuckDB scans (table_scan.cpp:934) and read_duckdb (read_duckdb.cpp:530).\n(2) It has one of two shapes:\n (a) `OPERATOR_NOT && op.children.size() == 1 && IsPositiveSubstringMatch(*op.children[0])` (111-112). The child is `contains` with a non-empty constant, or a LIKE/ILIKE variant with an infix pattern (84-102).\n (b) `fname == \"!~~\" || \"!~~*\" || \"not_like_escape\" || \"not_ilike_escape\"` (119-120, abridged).\n The second argument must be a non-NULL VARCHAR BOUND_CONSTANT (124-132). LIKE patterns must pass IsInfixLikePattern: at least 3 characters, first and last '%', and at least one interior character that is neither '%' nor '_' (66-76). In the common case the LIKE rewrite turns '%x%' into NOT contains('x') (like_optimizations.cpp:135-157), while '%a%b%' stays '!~~' because an interior '%' is rejected (96-100).\n(3) The 0.95 decides the estimate only if every other non-optional table filter on that scan is also a negated substring match. Any filter without its own estimate gives 0.2 and the minimum wins (156, 248).\n(4) It is ignored if an equality filter reduced the estimate using distinct-count statistics: `if (!has_equality_filter && has_non_optional_filters)` (254).\nThere is no test on table, column, schema or literal content.",
+    "constants": "- NEGATED_SUBSTRING_MATCH_SELECTIVITY = `1.0 - SUBSTRING_MATCH_SELECTIVITY` = 0.95 (106). It is the complement of the pre-existing guess 0.05 (64), so it is logically consistent with the positive case, though NULL rows are ignored. It is not derived from data, pattern length or column statistics. It suits q13, where the issue reports ~14.8M actual rows against an old ~3M estimate. It is a poor guess for common needles: NOT LIKE '%e%' on English text may keep very few rows but is still estimated at 95%.\n- Pattern shape (66-76): `pattern.size() < 3` and '%' at both ends. Just outside it, NOT prefix, NOT suffix, '<>' and NOT IN keep 0.2, although they are usually equally unselective; the author lists these as follow-ups. So the fix covers one narrow subset of negated predicates, and that subset includes q13's. q16's `p_type NOT LIKE 'MEDIUM POLISHED%'` (q16.sql:12) is not covered.\n- Initial value 1.0 for the minimum (227, 154): the neutral identity. Filters returning 0.2 still produce 0.2. An empty conjunction returns DEFAULT_SELECTIVITY (151-153). Because it is a minimum rather than a product, two negated matches still give 0.95.\n- DEFAULT_SELECTIVITY = 0.2: unchanged, upstream-style. It creates a cliff: adding an always-true `key > 0` to the query drops the estimate from 95% to 20%. The author used this to recover the old plan.\n- The benefit also depends on constants in plan_aggregate.cpp that this patch did not change: DENSE_PERFECT_HT_MAX_BITS = 21 (24), DENSE_PERFECT_HT_MIN_ROWS_PER_SLOT = 4 (26), and the test `estimated_cardinality < min_rows_per_slot * total_slots` (278). By my arithmetic, sf10's 1.5M customer keys need 21 bits, so 4 x 2^21 = 8.4M rows are required. The old ~3M estimate fails and ~14.25M passes. A key range needing 22 bits (for example sf30) would not switch.",
+    "natural_class": "Any query over a native DuckDB table whose only non-optional scan filters are negated infix text searches gets the new estimate. Such queries include log exclusion, spam or test-account exclusion and free-text blacklists. The new estimate feeds join ordering, estimates of non-reorderable joins (359-363) and aggregation, and the aggregate choice. A faster plan is not guaranteed, because it needs a downstream decision to flip.\nExample 1 (aggregate choice): SELECT user_id, count(*) FROM page_views WHERE url NOT LIKE '%/healthcheck%' GROUP BY user_id; may become a perfect-hash aggregate if user_id is dense and there are enough rows per slot.\nExample 2 (join order): SELECT d.region, sum(l.bytes) FROM log_lines l JOIN devices d ON l.device_id = d.id WHERE l.message NOT ILIKE '%debug%' GROUP BY d.region; log_lines is no longer assumed to shrink 5x, which can affect build-side choice.\nAmong the TPC-H templates, the only NOT LIKE predicates in extension/tpch/dbgen/queries are q13's infix one (q13.sql:11) and q16's prefix one (q16.sql:12), so only q13 matches the new code. The author's bench on the timeable sf10 templates was geomean -0.1%, within noise.",
+    "fallback": "If the expression is not recognised, EstimateFilterSelectivity returns DEFAULT_SELECTIVITY (150, 161), as before; positive substring matches still return 0.05 (144-146). Mixed filter sets are capped at 0.2, as before. An equality filter that reduced cardinality through distinct counts still overrides the guess (253-254). Predicates inside an OR filter, above the scan, or on scans without expression pushdown get no 0.95 estimate. Only the estimate changes, so results cannot change through this patch, but a wrong 0.95 can pick a worse plan: an oversized perfect hash table, or a bad join order. The perfect-hash path still has its own memory guard (`total_slots * state_width * (threads + 1) > max_memory / 4`, plan_aggregate.cpp:284). There is no runtime correction of the guess.",
+    "label": "heuristic",
+    "label_reason": "Estimating a negation as the complement of the positive estimate is principled, and the code names no benchmark table, column or literal, so ordinary text-exclusion queries benefit. It is still a fixed guess, limited to negated infix patterns, while NOT prefix, NOT suffix, <> and NOT IN keep 0.2 despite the same argument. It does not combine with other filters: one unrecognised filter drops the estimate back to 0.2. It can be badly wrong for common short needles. Only q13 matches in TPC-H, and its gain comes from crossing a separate perfect-hash density guard. An upstream version would probably be accepted, ideally covering all negated predicates or using sampling. It is not special_case because the trigger is a common SQL predicate class, independent of schema.",
+    "citations": [
+      "src/optimizer/join_order/relation_statistics_helper.cpp:64 `static constexpr double SUBSTRING_MATCH_SELECTIVITY = 0.05;`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:67 `if (pattern.size() < 3 || pattern.front() != '%' || pattern.back() != '%')`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:106 `NEGATED_SUBSTRING_MATCH_SELECTIVITY = 1.0 - SUBSTRING_MATCH_SELECTIVITY;`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:111-112 `op.GetExpressionType() == ExpressionType::OPERATOR_NOT && op.children.size() == 1 && IsPositiveSubstringMatch(*op.children[0])`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:120 `fname == \"!~~\" || fname == \"!~~*\" || fname == \"not_like_escape\" || fname == \"not_ilike_escape\"`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:144-145 `if (IsNegatedSubstringMatch(*expr_filter.expr)) { return NEGATED_SUBSTRING_MATCH_SELECTIVITY;`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:156 `result = MinValue(result, EstimateFilterSelectivity(*child));`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:161 `return RelationStatisticsHelper::DEFAULT_SELECTIVITY;`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:227 `double default_selectivity = 1.0;`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:248 `default_selectivity = MinValue(default_selectivity, EstimateFilterSelectivity(*it.second));`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:254 `if (!has_equality_filter && has_non_optional_filters)`",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:363 `ret.cardinality = MaxValue(ret.cardinality, child_cardinality);`",
+      "src/include/duckdb/optimizer/join_order/relation_statistics_helper.hpp:57 `static constexpr double DEFAULT_SELECTIVITY = 0.2;`",
+      "src/optimizer/join_order/relation_manager.cpp:368 `auto stats = RelationStatisticsHelper::ExtractGetStats(get, context);`",
+      "src/optimizer/filter_combiner.cpp:382 `if (!get.function.pushdown_expression)`",
+      "src/function/table/table_scan.cpp:934 `scan_function.pushdown_expression = TableScanPushdownExpression;`",
+      "src/function/table/read_duckdb.cpp:530 `read_duckdb.pushdown_expression = DuckDBScanPushdownExpression;`",
+      "src/optimizer/rule/like_optimizations.cpp:97 `if (pattern[i] == '%' || pattern[i] == '_')`",
+      "src/optimizer/rule/like_optimizations.cpp:137 `return ApplyRule(root, GetStringContains(), patt_str, is_not_like);`",
+      "src/optimizer/rule/like_optimizations.cpp:156 `make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_NOT, LogicalType::BOOLEAN)`",
+      "src/execution/physical_plan/plan_aggregate.cpp:24 `DENSE_PERFECT_HT_MAX_BITS = 21`",
+      "src/execution/physical_plan/plan_aggregate.cpp:26 `DENSE_PERFECT_HT_MIN_ROWS_PER_SLOT = 4`",
+      "src/execution/physical_plan/plan_aggregate.cpp:278 `if (op.children[0]->estimated_cardinality < min_rows_per_slot * total_slots)`",
+      "src/execution/physical_plan/plan_aggregate.cpp:284 `if (total_slots * state_width * (threads + 1) > max_memory / 4)`",
+      "extension/tpch/dbgen/queries/q13.sql:11 `AND o_comment NOT LIKE '%special%requests%'`",
+      "extension/tpch/dbgen/queries/q16.sql:12 `AND p_type NOT LIKE 'MEDIUM POLISHED%'`",
+      ".dbe/review/issue.md:12 `the orders scan has 14.8M actual rows against the old ~3M estimate`",
+      ".dbe/review/issue.md:14 `434\u2013439 ms (new) vs 469\u2013474 ms (old plan), about -7.5%`"
+    ]
+  },
+  "audit_cost_usd": 0.5110472
+}

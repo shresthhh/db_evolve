@@ -1,0 +1,73 @@
+{
+  "id": "E0037",
+  "sha": "e460138f895177003f18e87074ac06b62bbcc72f",
+  "subject": "E0037: Push small constant string IN/OR-of-equalities as a real (non-optional) ConjunctionOr table filter",
+  "files": [
+    "src/optimizer/filter_combiner.cpp"
+  ],
+  "static": {
+    "added_lines": 25,
+    "removed_lines": 0,
+    "conditions": 3,
+    "numeric_constants": [],
+    "string_literals": []
+  },
+  "accepted_gain": 1.0292539660556101,
+  "accepted_faster": {
+    "q01@sf1": 1.07,
+    "q02@sf10": 1.16,
+    "q04@sf1": 1.12,
+    "q05@sf1": 1.15,
+    "q06@sf1": 1.13,
+    "q07@sf1": 1.07,
+    "q08@sf1": 1.07,
+    "q10@sf1": 1.12,
+    "q12@sf1": 1.25,
+    "q12@sf10": 1.11,
+    "q12@sf3": 1.06,
+    "q12@sf30": 1.08,
+    "q14@sf10": 1.06,
+    "q17@sf1": 1.07,
+    "q17@sf3": 1.07,
+    "q19@sf10": 1.18,
+    "q19@sf3": 1.11,
+    "q19@sf30": 1.18
+  },
+  "audit": {
+    "mechanism": "Short predicates of the form `string_col IN (const, ...)` or `string_col = c1 OR string_col = c2 ...` are now pushed into the table scan as a mandatory OR-of-equalities filter, and the predicate above the scan is removed. Before, only an optional (zone-map pruning) filter was pushed, and a FILTER operator re-evaluated the predicate on materialised strings; the FILTER was lowered to an OR chain for up to 4 constants, or a MARK join for 5 or more (`src/optimizer/in_clause_rewriter.cpp:60`). Dictionary-compressed segments with at most 4096 entries now evaluate the predicate once per dictionary entry and map the result through the codes. Other encodings use the existing per-row `CONJUNCTION_OR` code in `ColumnSegment::FilterSelection`, and other columns are then read only for surviving rows. A side effect is that the join-order estimator now counts the filter as non-optional, applying default selectivity (0.2) when no equality filter or smaller estimate applies. The two pieces that make the scan evaluation fast (the dictionary filter from E0036 and the generic OR evaluation) are in other code; this diff only changes the optimizer's decision.",
+    "trigger": "Reached from `PushdownGet` only if the scan supports `filter_pushdown` and has no table filters yet (pushdown_get.cpp:84,95).\n\nIN path (`TryPushdownInFilter`): expression is `COMPARE_IN`; child 0 is a plain `BOUND_COLUMN_REF` (filter_combiner.cpp:525); column is not a pushdown extract (531); every list item is a `VALUE_CONSTANT` and non-NULL (539-548); single-item lists and dense integer ranges are already handled earlier (557, 572); then `type.id() == LogicalTypeId::VARCHAR && in_list.size() <= MAX_PUSHED_EQUALITY_DISJUNCTION` (583).\n\nOR path (`TryPushdownOrClause`): `CONJUNCTION_OR` where each child is column-vs-constant comparison (either side) on the same column (626-648). `conj.children.size() <= MAX_PUSHED_EQUALITY_DISJUNCTION` (616), every constant non-NULL (653 clears the flag), and for every child `comparison_type == COMPARE_EQUAL`, constant type VARCHAR and column type VARCHAR (671-675).\n\nThe trigger uses no table size, selectivity, distinct count, dictionary size, encoding or table/column name test. The dictionary benefit additionally requires `AllowDictionaryScan` and `dictionary_size <= DICTIONARY_FILTER_MAX_SIZE` in the scan (dictionary_compression.cpp:181-182), which predates this change. Parquet scans that support filter pushdown also receive the filter, since the rule is not limited to native storage.",
+    "constants": "MAX_PUSHED_EQUALITY_DISJUNCTION = 16 (filter_combiner.cpp:35): a hand-picked cap. The diff and the author's summary give no derivation. It plausibly limits the generic scan path, which evaluates each equality in turn and deduplicates matches with a nested linear search (column_segment.cpp:419-439). It is not tightly fitted to TPC-H: the stock q12 and q19 `l_shipmode` lists have 2 values each. With 17 or more values, the old optional `InFilter` plus FILTER/MARK-join path is used, so there is a hard step at 16/17.\n\nType restriction to VARCHAR (583, 671-675): chosen for regression risk; the author says numeric IN lists were left out because of 'the issue's regression risk'. A non-dense integer list such as q16's `p_size IN (49, 14, ...)` keeps the old path.\n\nDICTIONARY_FILTER_MAX_SIZE = 4096 (dictionary_compression.cpp:174) is an earlier constant from E0036; segments above it fall back to scan plus generic filter.\n\nDEFAULT_SELECTIVITY = 0.2 (relation_statistics_helper.hpp:57) is existing. It now also applies here because the filter is no longer `OPTIONAL_FILTER` (relation_statistics_helper.cpp:207-218); it is applied only if no other filter lowered the estimate. The 0.2 is independent of list length, so a selective list is overestimated and a list covering most rows is underestimated.",
+    "natural_class": "Any scan filtering a string column by a short constant list: status, category, country, event type, log level. No TPC-H schema or data dependence.\n\nExample 1: `SELECT user_id, sum(amount) FROM payments WHERE status IN ('failed', 'refunded') GROUP BY user_id;`\nExample 2: `SELECT count(*) FROM logs WHERE level = 'ERROR' OR level = 'FATAL';`\nExample 3 (formerly a MARK join): `SELECT * FROM orders WHERE country IN ('DE','FR','IT','ES','NL','BE','AT');`\n\nNot covered: numeric lists, lists over expressions (`lower(x) IN (...)`, `substring(...) IN (...)`), NOT IN, lists of 17 or more, and OR chains containing NULL or other comparisons.\n\nGains are expected mainly for selective lists or dictionary-encoded columns. A non-dictionary segment with a list matching most rows may lose: the dedup loop compares each new match to all earlier ones (column_segment.cpp:430-434), up to about 2 million comparisons for a 2048-row vector if every row matches.\n\nLikely defect outside the benchmark (found by reading, not executed): that same loop appends matches child by child, so on the generic path `sel` can come out unordered (e.g. all 'a' rows, then all 'b' rows). `RLESelect` throws `InternalException(\"Error in RLESelect - selection vector indices are not ordered\")` on an unordered selection (rle.cpp:444-445). It would be reachable when the string column is FSST, uncompressed or otherwise lacks a filter callback and another projected column is RLE with validity select support and is read through `Select` (standard_column_data.cpp:118-124). Output order within a vector could also differ from insertion order. The small-dictionary path is safe, as it emits rows in input order (dictionary_compression.cpp:205-224). The unordered OR code predates this change, but this change makes it commonly reachable.",
+    "fallback": "IN lists failing the type or size check continue to the unchanged `OptionalFilter(InFilter)` and `PUSHED_DOWN_PARTIALLY` (filter_combiner.cpp:593-598). OR chains failing the flag keep `OptionalFilter(ConjunctionOrFilter)` and `PUSHED_DOWN_PARTIALLY` (684-687). In both cases the FILTER stays above the scan as before. Structural failures still return `NO_PUSHDOWN`. There is no runtime fallback once the filter is mandatory: on non-dictionary encodings or large dictionaries the scan runs the generic per-row OR code, with no adaptive return to the FILTER operator, and the adaptive filter can only reorder it.",
+    "label": "heuristic",
+    "label_reason": "Fully pushing short string IN/OR equality predicates into the scan is a standard technique, and the trigger is syntactic and natural, with no reference to TPC-H schema, data or sizes; stock q12 and q19 use it through `l_shipmode IN (...)`. It is not 'general' because it is gated by an unjustified cap of 16 and a VARCHAR-only restriction, with no selectivity, encoding or dictionary-size check, so its payoff depends on selective lists or on dictionary-coded columns like `l_shipmode`. The generic OR evaluator it now relies on was not made robust: it deduplicates quadratically and can yield unordered selections. The author measured only sf10 hot (geomean -4.6%; q19 -16.6%, q12 -9.3%), and the summary says sf1, sf3, sf30 and sf100 were not valid checks and that plans were not compared. The idea would likely be accepted upstream, but with a fixed OR evaluator (ordered, linear) and possibly a different cap or a real IN filter.",
+    "citations": [
+      "src/optimizer/filter_combiner.cpp:35 `static constexpr idx_t MAX_PUSHED_EQUALITY_DISJUNCTION = 16;`",
+      "src/optimizer/filter_combiner.cpp:583 `if (type.id() == LogicalTypeId::VARCHAR && in_list.size() <= MAX_PUSHED_EQUALITY_DISJUNCTION)`",
+      "src/optimizer/filter_combiner.cpp:586-591 `make_uniq<ConjunctionOrFilter>()` ... `return FilterPushdownResult::PUSHED_DOWN_FULLY;`",
+      "src/optimizer/filter_combiner.cpp:525 `if (func.children[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF)`",
+      "src/optimizer/filter_combiner.cpp:544 `if (const_value_expr.value.IsNull())`",
+      "src/optimizer/filter_combiner.cpp:616 `bool all_string_equalities = conj.children.size() <= MAX_PUSHED_EQUALITY_DISJUNCTION;`",
+      "src/optimizer/filter_combiner.cpp:653 `all_string_equalities = false;` for NULL constants",
+      "src/optimizer/filter_combiner.cpp:671-675 `comparison_type != ExpressionType::COMPARE_EQUAL || ... != LogicalTypeId::VARCHAR`",
+      "src/optimizer/filter_combiner.cpp:680-682 `if (all_string_equalities) { ... PUSHED_DOWN_FULLY`",
+      "src/optimizer/filter_combiner.cpp:594-598 unchanged fallback: `auto optional_filter = make_uniq<OptionalFilter>();` ... `PUSHED_DOWN_PARTIALLY`",
+      "src/optimizer/filter_combiner.cpp:724-726 `the filter has been pushed down entirely - we can prune it`",
+      "src/optimizer/pushdown/pushdown_get.cpp:84 `if (!get.table_filters.filters.empty() || !get.function.filter_pushdown)`",
+      "src/optimizer/in_clause_rewriter.cpp:60 `if (expr.children.size() < 6 || !all_scalar)` (otherwise MARK join)",
+      "src/optimizer/join_order/relation_statistics_helper.cpp:207 `if (it.second->filter_type != TableFilterType::OPTIONAL_FILTER) { has_non_optional_filters = true;`",
+      "src/include/duckdb/optimizer/join_order/relation_statistics_helper.hpp:57 `static constexpr double DEFAULT_SELECTIVITY = 0.2;`",
+      "src/storage/compression/dictionary_compression.cpp:174 `static constexpr idx_t DICTIONARY_FILTER_MAX_SIZE = 4096;`",
+      "src/storage/compression/dictionary_compression.cpp:185 `evaluate the filter on all non-NULL dictionary entries`",
+      "src/storage/table/column_segment.cpp:430 `for (idx_t res_idx = 0; res_idx < count_total; res_idx++)` (quadratic dedup)",
+      "src/storage/table/column_segment.cpp:437 `result_sel.set_index(count_total++, new_idx);` (child-by-child order)",
+      "src/storage/compression/rle.cpp:445 `throw InternalException(\"Error in RLESelect - selection vector indices are not ordered\")`",
+      "src/storage/table/standard_column_data.cpp:118 `if (!has_select || !validity_has_select || !scan_entire_vector || dense_bitpacked_select)`",
+      "src/storage/table/row_group.cpp:817 `col_data.Select(transaction, state.vector_index, state.column_scans[i], result.data[i], sel,`",
+      "extension/tpch/dbgen/queries/q12.sql:22 `AND l_shipmode IN ('MAIL', 'SHIP')`",
+      "extension/tpch/dbgen/queries/q19.sql:12 `AND l_shipmode IN ('AIR', 'AIR REG')`",
+      "extension/tpch/dbgen/queries/q16.sql:13 `AND p_size IN (49, 14, 23, 45, 19, 3, 36, 9)` (integer: not covered)"
+    ]
+  },
+  "audit_cost_usd": 0.7685582
+}

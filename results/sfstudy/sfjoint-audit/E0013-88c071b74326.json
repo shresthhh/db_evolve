@@ -1,0 +1,65 @@
+{
+  "id": "E0013",
+  "sha": "88c071b74326018c37734a321c18f7fb76f49339",
+  "subject": "E0013: Transitive join filters: push a lower join's build-key filter into an upper join's build-side scan on an equivalent key",
+  "files": [
+    "src/execution/operator/join/physical_join.cpp",
+    "src/optimizer/join_filter_pushdown_optimizer.cpp",
+    "src/parallel/executor.cpp",
+    "src/parallel/meta_pipeline.cpp"
+  ],
+  "static": {
+    "added_lines": 214,
+    "removed_lines": 4,
+    "conditions": 33,
+    "numeric_constants": [],
+    "string_literals": [
+      "\"duckdb/execution/operator/join/join_filter_pushdown.hpp\"",
+      "\"duckdb/execution/operator/scan/physical_table_scan.hpp\""
+    ]
+  },
+  "accepted_gain": 1.0069562294446213,
+  "accepted_faster": {
+    "q02@sf10": 1.07,
+    "q09@sf10": 1.35
+  },
+  "audit": {
+    "mechanism": "When an upper INNER/SEMI hash join J2 has an equality key on its probe side that is also the key of a lower, filtered INNER equi-join J1 on the same probe path, J1 now also pushes its runtime filters (min/max, a zonemap-only IN list, and a bloom filter when eligible) into the base-table scan(s) on J2's build side. J2's build pipeline is made to wait for J1's build so the filters exist when that scan starts. This is transitive semi-join reduction (sideways information passing): rows of J2's build side that could only match probe rows J1 eliminates are dropped before they are materialised and hashed.",
+    "trigger": "Optimizer (post-order, so lower joins already have their filters). All of the following must hold:\n(1) J2 is INNER or SEMI: `if (join.join_type != JoinType::INNER && join.join_type != JoinType::SEMI) return;`.\n(2) J2 has any condition with `cond.comparison == COMPARE_EQUAL` and both sides BOUND_COLUMN_REF. Multi-key J2 is allowed. Conditions are tried in order and the first that yields a target is used (\"one transitive filter per join suffices\").\n(3) Following the probe column down children[0] through LOGICAL_FILTER, LOGICAL_PROJECTION (plain column ref only) and LOGICAL_COMPARISON_JOIN (of any join type, probe side only), a J1 is found with `join.join_type == JoinType::INNER && info && info->build_side_has_filter && info->join_condition.size() == 1`. That condition must be COMPARE_EQUAL between two column refs of equal type, and the traced binding must equal its left or right ref. Aggregates, delim joins, unions and compressed-materialization function projections stop the search.\n(4) Types match exactly: `cond.left->return_type != key_type || cond.right->return_type != key_type` -> skip, and `target.columns[0].storage_type != key_type` -> skip.\n(5) The existing GetPushdownFilterTargets finds a LogicalGet with filter_pushdown under J2's build side.\n`build_side_has_filter` is computed only if J1 already has a scan target of its own (`if (!pushdown_info->probe_info.empty())`). It is true if any descendant of J1's build has a table filter, FILTER or TOP_N, or if J1's build is a DELIM_GET.\n\nPipelines: the wait is added if J1 became a HASH_JOIN, the meta-pipeline is not in a recursive CTE, the sibling is a JOIN_BUILD with the same parent pipeline, and a pipeline in that sibling has a TABLE_SCAN source whose DynamicTableFilterSet pointer equals one of J1's. Scans deeper than the sibling's own pipelines (for example below an aggregate) get the filter but not the wait, so whether it takes effect there depends on timing.\n\nRuntime: filters come from the pre-existing finalize code, for in-memory J1 builds with Count()>0. An external J1 pushes none. The bloom filter additionally needs J1 to have exactly one condition, not be a perfect hash join, and have estimated probe cardinality > build count.",
+    "constants": "The change adds no numeric thresholds. It inherits these, all outside the diff:\n- Bloom filter requires `build_to_probe_ratio > 1.0` (J1 estimated probe rows / J1 hash table rows). At or below 1 only min/max/IN filters are pushed. The ratio looks at J1's probe, not at the size of J2's build scan that now receives the filter, so it is not a cost model for the new target.\n- BF_THRESHOLD 0.25 / BF_CHECK_N 75 and MIN_MAX_THRESHOLD 0.75 / MIN_MAX_CHECK_N 30: parameters of the runtime SelectivityOptionalFilter wrapper, which per its name and the code comment lets an unselective optional filter be disabled. I did not trace its update logic.\n- dynamic_or_filter_threshold, default 50: above this the IN list is not generated. The IN list is optional and used for zonemap pruning only.\nThe limits added here are structural: exactly one filtered condition in J1, exact type equality, and one transitive filter per J2. The first follows the single-column bloom filter restriction, the type rule protects bloom hash agreement, and neither appears fitted to data sizes. Just outside them the plan simply gets no transitive filter.\nThere is no cost gate on the new pipeline dependency. J2's build waits for J1's build even if the pushed filter is only min/max or turns out unselective. For q02 and q11 the author reports changes of both signs (q02 +8.1% to -6.8%, q11 +9.2% to -4.0%) and calls them noise.",
+    "natural_class": "Chains or stars where one key is shared by a filtered dimension, the probe (fact) table and a second large table that the optimizer put on an upper build side. Common in schemas with composite keys or several tables keyed on the same entity.\nExample 1: SELECT s.store_id, sum(s.qty * i.unit_cost) FROM sales s JOIN products p ON s.product_id = p.product_id JOIN inventory i ON i.product_id = s.product_id AND i.store_id = s.store_id WHERE p.brand LIKE '%acme%' GROUP BY s.store_id; -- products filter reaches the inventory scan, if products is joined below inventory and inventory is a build side.\nExample 2: SELECT e.ts, d.payload FROM events e JOIN users u ON e.user_id = u.id JOIN user_devices d ON d.user_id = e.user_id WHERE u.country = 'NZ'; -- users' key filter reaches user_devices.\nWhether it fires depends on join order and build-side choice; these examples were not executed. In this workload the author demonstrates one beneficiary, q09 (partsupp scan filtered by p_partkey). The gain is large only when J1 is selective and J2's build scan is large. For J2 joins whose probe equality set has no filtered lower join, nothing changes.",
+    "fallback": "If no lower join qualifies, nothing is added to any probe_info and the old join filters are used unchanged. Without a matching dynamic filter set no extra dependency is added, and the executor and AddRecursiveDependencies checks normally find nothing, so old scheduling applies. These checks inspect pipeline dependencies generically, so they run for every plan.\nWhen the path does fire, two existing scheduling rules are relaxed. AddRecursiveDependencies returns early for that join, skipping all its breadth-first-prevention dependencies. The waiting build is excluded from the sibling Combine/PrepareFinalize/Finalize synchronisation, so the TemporaryMemoryManager no longer sees its memory need together with its siblings'; this may matter for near-memory-limit queries and was not measured.\nCycle freedom relies on these guards. VerifyScheduledEvents checks only under DEBUG, so a missed cycle would not be detected in release.\nSemantic risk from reuse: GetPushdownFilterTargets recurses through LIMIT, TOP_N and DISTINCT (already so in the base commit), and is now applied to a join's build side, where a small LIMIT/TOP_N subquery is a likely shape. A filter applied below TOP_N can change which rows survive. Such a scan often starts before the filter exists, because deeper scans get no wait, so any effect would be timing dependent. This was identified by reading, not reproduced, and the author's spot check did not list it.",
+    "label": "general",
+    "label_reason": "Pushing a join's key filter to other scans in the same equality class is a standard technique (transitive semi-join reduction / sideways information passing). The trigger is expressed in join types, column equivalence and type equality, with no table sizes, schema names or new tuned constants. It also handles multi-key upper joins, INNER and SEMI, and any scan target. Reservations: the demonstrated benefit is one query (q09), there is no cost gate on the serialising pipeline dependency, and the single-condition lower join and exact-type rules narrow coverage. These are conservative implementation limits rather than benchmark recognition. An upstream reviewer would probably ask for a cost check, a guard against LIMIT/TOP_N/DISTINCT on the build side, and stronger cycle handling.",
+    "citations": [
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:386: `if (join.join_type != JoinType::INNER && join.join_type != JoinType::SEMI) {`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:390: `if (cond.comparison != ExpressionType::COMPARE_EQUAL ||` (and both sides BOUND_COLUMN_REF, 391-392)",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:344: `if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) { return nullptr;` (projections must be plain column refs)",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:355: `if (join.join_type == JoinType::INNER && info && info->build_side_has_filter &&` / 356: `info->join_condition.size() == 1) {`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:370: `if (!BindingIsOutput(*join.children[0], binding)) {` (probe side only)",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:402: `if (cond.left->return_type != key_type || cond.right->return_type != key_type) {`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:415: `if (target.columns[0].storage_type != key_type) {`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:425: `lower_join->filter_pushdown->probe_info.push_back(std::move(get_filter));`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:429: `// one transitive filter per join suffices`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:302: `if (!pushdown_info->probe_info.empty()) {` (build_side_has_filter assigned only here; 307 for DELIM_GET, 309 IsFiltering)",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:184: `bool JoinFilterPushdownOptimizer::IsFiltering(` (any descendant table filter, FILTER or TOP_N)",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:63: `case LogicalOperatorType::LOGICAL_LIMIT:` ... 66: `LOGICAL_TOP_N`, 67: `LOGICAL_DISTINCT` (pre-existing recursion, now used on build sides at 412)",
+      "src/execution/operator/join/physical_join.cpp:38: `if (op.type != PhysicalOperatorType::HASH_JOIN || meta_pipeline.HasRecursiveCTE()) {`",
+      "src/execution/operator/join/physical_join.cpp:49: `sibling->Type() != MetaPipelineType::JOIN_BUILD`; 53: `if (!parent || !RefersToSameObject(*parent, current)) {`",
+      "src/execution/operator/join/physical_join.cpp:60: `source->type != PhysicalOperatorType::TABLE_SCAN`",
+      "src/execution/operator/join/physical_join.cpp:69: `pipeline->AddDependency(child_meta_pipeline.GetBasePipeline());` (no cost condition)",
+      "src/execution/operator/scan/physical_table_scan.cpp: `if (op.dynamic_filters && op.dynamic_filters->HasFilters()) { table_filters = op.dynamic_filters->GetFinalTableFilters(...)` (filters are combined when the global source state is created)",
+      "src/execution/operator/join/physical_hash_join.cpp:776: `const bool can_use_bf = ht->conditions.size() == 1 && cmp == ExpressionType::COMPARE_EQUAL;`",
+      "src/execution/operator/join/physical_hash_join.cpp:782: `const bool probe_larger_then_build = build_to_probe_ratio > 1.0;`",
+      "src/execution/operator/join/physical_hash_join.cpp:785: `return can_use_bf && build_side_has_filter && probe_larger_then_build;`",
+      "src/execution/operator/join/physical_hash_join.cpp:995: `if (filter_pushdown && !sink.skip_filter_pushdown && ht.Count() > 0) {` (reached only for in-memory builds)",
+      "src/include/duckdb/planner/filter/selectivity_optional_filter.hpp:49-53: `MIN_MAX_THRESHOLD = 0.75f`, `MIN_MAX_CHECK_N = 30`, `BF_THRESHOLD = 0.25f`, `BF_CHECK_N = 75`",
+      "src/include/duckdb/main/settings.hpp:703: `DefaultValue = \"50\"` (dynamic_or_filter_threshold)",
+      "src/parallel/executor.cpp:236: `waits_for_sibling[child_idx] = true;` (skipped in the sync loop at 244 and 255-256)",
+      "src/parallel/meta_pipeline.cpp:174: `// if any of the new dependencies already waits for one of these pipelines ...` followed by `return;` at 182",
+      "src/parallel/executor.cpp: `void Executor::VerifyScheduledEvents(...) { #ifdef DEBUG` (cycle check only in DEBUG)",
+      ".dbe/review/issue.md: `q09: 548\u2192404 ms (-26%) on the first run, 507\u2192419 ms (-17%) on the second` and `Other templates moved within noise`"
+    ]
+  },
+  "audit_cost_usd": 0.6033092
+}

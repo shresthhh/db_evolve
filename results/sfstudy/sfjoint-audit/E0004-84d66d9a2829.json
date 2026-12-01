@@ -1,0 +1,73 @@
+{
+  "id": "E0004",
+  "sha": "84d66d9a28293b3ce49540f1ab20f2b6c71b0b80",
+  "subject": "E0004: Software prefetch of hash-table entries and build rows in hash join probe for large tables",
+  "files": [
+    "src/execution/join_hashtable.cpp"
+  ],
+  "static": {
+    "added_lines": 30,
+    "removed_lines": 0,
+    "conditions": 3,
+    "numeric_constants": [],
+    "string_literals": []
+  },
+  "accepted_gain": 1.024069148336713,
+  "accepted_faster": {
+    "q02@sf10": 1.12,
+    "q03@sf1": 1.11,
+    "q03@sf30": 1.16,
+    "q04@sf1": 1.06,
+    "q04@sf30": 1.05,
+    "q05@sf100": 1.24,
+    "q08@sf1": 1.05,
+    "q09@sf3": 1.06,
+    "q11@sf10": 1.07,
+    "q13@sf1": 1.05,
+    "q13@sf100": 1.09,
+    "q13@sf3": 1.08,
+    "q17@sf1": 1.07,
+    "q17@sf3": 1.08,
+    "q21@sf10": 1.07,
+    "q21@sf100": 1.16,
+    "q21@sf30": 1.15,
+    "q22@sf1": 1.1,
+    "q22@sf100": 1.16
+  },
+  "audit": {
+    "mechanism": "When a regular hash join probes a large build table, the engine now issues CPU prefetch hints for a whole vector of probe rows before touching the table. The first pass prefetches each row's initial slot in the pointer table. After the slots are read, and in each later linear-probing round, a second pass prefetches the first cache line of every candidate build row just before the key comparison. Cache misses can then overlap instead of being taken one by one. This is vector-at-a-time group prefetching; results and plan choice are unaffected, and only the timing of memory accesses changes. It does not cover duplicate-chain following (AdvancePointers), payload gathering, the hash table build, new pointer-table slots reached in later probing rounds, or key bytes beyond a row's first cache line.",
+    "trigger": "The only new condition is in GetRowPointersInternal: `ht.capacity * sizeof(ht_entry_t) >= PROBE_PREFETCH_THRESHOLD_BYTES`, with the threshold at `idx_t(1) << 20` (1 MiB). It tests the actual allocated pointer table, not an estimate. There is no test on join type, key type, number of keys, selectivity or plan shape. An entry is one 8-byte hash_t, so this means capacity >= 131072 slots. Capacity is NextPowerOfTwo(count * load_factor) with a 16384 minimum, so a fresh in-memory table (load factor 2.0) qualifies from 32,769 build rows, and one using the external load factor (1.5) qualifies from 43,692 rows (both derived from the code). An already allocated larger hash map is reused at its full capacity, so a later smaller external partition can also qualify. The code is reached from Probe (in-memory and external, with or without precomputed hashes) and ProbeAndSpill. It is not reached when the perfect hash join executor is used: ExecuteInternal returns before Probe in that case. Perfect join requires an INNER join on a single integer equality key, build range <= 1048576 and no duplicates. The hint is compiled only under `defined(__GNUC__) || defined(__clang__)`.",
+    "constants": "(1) PROBE_PREFETCH_THRESHOLD_BYTES = 1 MiB. The comment justifies it as 'larger than typical L2 caches'. That is a hardware rationale, but the value is a fixed guess: it is not read from the machine, and the author reports no sweep. L2 sizes vary by CPU, so on a large-L2 machine the 1 MiB table itself may still fit. It tests only the pointer table and not row data, so a small-count build with wide rows (e.g. 30,000 rows of several hundred bytes) gets no row prefetch even though its rows exceed L2. Capacity jumps by powers of two, so the effective cutoff is 32,768 to 32,769 rows at load factor 2.0: the table goes from 512 KiB to 1 MiB. Just below, the old probe runs; just above, two extra light passes are added. No evidence of tuning to TPC-H cardinalities was found in the diff or the author's text. (2) __builtin_prefetch(ptr, 0, 3): read intent, maximum temporal locality, a standard choice. (3) Prefetch distance is implicitly the whole probe vector (STANDARD_VECTOR_SIZE at most), not a tuned distance; the author says a fixed distance of 16 was not tried. A whole vector can exceed the number of outstanding misses a core supports, so some hints may stall or be less effective; this was not measured. The perfect hash join cutoff (1048576) and load factors (2.0 and 1.5) are pre-existing and unchanged.",
+    "natural_class": "Any equi-join using DuckDB's regular hash join whose build side has roughly 33,000 rows or more. The largest expected benefit is on builds well beyond cache with random probe keys; clustered or cached probes gain little and pay for the extra passes. Examples outside TPC-H: (a) `SELECT u.country, count(*) FROM clicks c JOIN users u ON c.user_uuid = u.user_uuid GROUP BY u.country` with 5 million users (a UUID key rules out the perfect hash join); (b) `SELECT * FROM events e LEFT JOIN sessions s ON e.session_id = s.session_id AND e.tenant_id = s.tenant_id` with 1 million sessions; (c) `SELECT count(*) FROM log WHERE ip NOT IN (SELECT ip FROM blocklist)` with 100,000 distinct VARCHAR ips, if planned with the subquery as build side. None depends on a TPC-H schema, and no TPC-H name or type appears in the condition.",
+    "fallback": "Below 1 MiB, `prefetch` is false and both added loops are skipped. The probe, match and linear-probing code is otherwise untouched, so the remaining cost is computing one boolean per call and testing it per loop round. On compilers other than GCC and Clang the hint is a no-op, although the loops remain in source (an optimizer may remove them). Perfect hash joins and the chain-following code are unchanged. A prefetch is only a hint and cannot change results: the slot addresses are masked into the table and row pointers come from occupied entries recorded for comparison. Above the threshold the old path always runs after the hints, so a case where they do not help costs two passes over the vector; nothing adapts to observed hit rate.",
+    "label": "general",
+    "label_reason": "Vectorised software prefetching in hash join probes is a standard technique, and the sole gate is the actual pointer-table size, applying to all join types and key types that use the regular hash table. Any such join with about 33,000 or more build rows takes it, and the 1 MiB constant has a hardware rationale rather than a query-shape or data-specific one. Caveats: the threshold is hardcoded and unswept, and the evidence is thin. By the author's own account only q21 was consistently past 5% (about 6%), other moves were within noise, q18 was +2.3% in one run and q11 +1.3% in another, and the mechanism was not confirmed by operator profiling. The author also reports that correctness passed only at sf10 because the bench tool appears to open the sf10 database at every scale, so behaviour at other scales was not tested. I did not rerun the benchmark or read this machine's cache sizes. The generality of the trigger is clear; the size and portability of the speedup are not established.",
+    "citations": [
+      "src/execution/join_hashtable.cpp:197: `static constexpr idx_t PROBE_PREFETCH_THRESHOLD_BYTES = idx_t(1) << 20;`",
+      "src/execution/join_hashtable.cpp:196: `//! Only prefetch when the pointer table is larger than typical L2 caches; smaller tables mostly hit in cache anyway`",
+      "src/execution/join_hashtable.cpp:189-193: `#if defined(__GNUC__) || defined(__clang__)` / `__builtin_prefetch(ptr, 0, 3);` / `#else` / `(void)ptr;`",
+      "src/execution/join_hashtable.cpp:296: `const bool prefetch = ht.capacity * sizeof(ht_entry_t) >= PROBE_PREFETCH_THRESHOLD_BYTES;`",
+      "src/execution/join_hashtable.cpp:299-300: `for (idx_t i = 0; i < count; i++) {` / `PrefetchForRead(entries + (hashes_dense[i] & ht.bitmask));` (before the do loop, so initial slots only)",
+      "src/execution/join_hashtable.cpp:313-317: `if (prefetch) {` ... `PrefetchForRead(row_ptrs[state.keys_to_compare_sel.get_index(i)]);` (inside the do loop, before Match at 324)",
+      "src/execution/join_hashtable.cpp:353: `} while (DUCKDB_UNLIKELY(keys_no_match_count > 0));`",
+      "src/execution/join_hashtable.cpp:763: `capacity = PointerTableCapacity(Count());`",
+      "src/execution/join_hashtable.cpp:783-784: `// Just use the current hash map` / `capacity = current_capacity;`",
+      "src/execution/join_hashtable.cpp:859,867: `GetRowPointers(keys, key_state, probe_state, ...` (both branches of Probe)",
+      "src/execution/join_hashtable.cpp:1743: `GetRowPointers(probe_keys, key_state, probe_state, hashes, current_sel, scan_structure.count,` (ProbeAndSpill)",
+      "src/execution/join_hashtable.cpp:973: `void ScanStructure::AdvancePointers(const SelectionVector &sel, const idx_t sel_count) {` (chain following; no prefetch, per a grep of the file)",
+      "src/include/duckdb/execution/join_hashtable.hpp:408,410,412: `DEFAULT_LOAD_FACTOR = 2.0;` `EXTERNAL_LOAD_FACTOR = 1.5;` `MINIMUM_CAPACITY = 16384;`",
+      "src/include/duckdb/execution/join_hashtable.hpp:418-419: `NextPowerOfTwo(LossyNumericCast<idx_t>(static_cast<double>(count) * load_factor));` / `return MaxValue<idx_t>(capacity, MINIMUM_CAPACITY);`",
+      "src/common/constants.cpp:26: `uint64_t NextPowerOfTwo(uint64_t v) {` (v-- then bit-smear, so exact powers are unchanged)",
+      "src/include/duckdb/execution/ht_entry.hpp:96: `hash_t value;`",
+      "src/execution/operator/join/physical_hash_join.cpp:1096-1100: `if (sink.perfect_join_executor) {` ... `return sink.perfect_join_executor->ProbePerfectHashTable(...)`",
+      "src/execution/operator/join/physical_hash_join.cpp:929: `ht.load_factor = JoinHashTable::EXTERNAL_LOAD_FACTOR;`",
+      "src/execution/operator/join/physical_hash_join.cpp:1519: `sink.hash_table->Probe(scan_structure, lhs_join_keys, join_key_state, probe_state, precomputed_hashes);`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:73-74: `op.join_type != JoinType::INNER || op.conditions.size() != 1 ||` / `... != ExpressionType::COMPARE_EQUAL || !TypeIsInteger(...)`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:108-109: `static constexpr idx_t MAX_BUILD_SIZE = 1048576;` / `if (build_range > Hugeint::Convert(MAX_BUILD_SIZE)) {`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:230-231: `if (bitmap_build_idx.RowIsValidUnsafe(idx)) {` / `return false;`",
+      ".dbe/review/issue.md:5: `Only q21 was consistently past 5%. The other moves are within noise, and I did not profile operators to confirm the probe-time drop.`",
+      ".dbe/review/issue.md:9: `The bench tool's correctness check failed at every scale factor except sf10.` and `Not tried: a fixed prefetch distance of 16 inside the loop`"
+    ]
+  },
+  "audit_cost_usd": 0.5106192
+}

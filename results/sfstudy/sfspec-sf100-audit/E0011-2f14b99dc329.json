@@ -1,0 +1,60 @@
+{
+  "id": "E0011",
+  "sha": "2f14b99dc32951c15aef6fce2eaff04695c66f44",
+  "subject": "E0011: Fuse EXISTS(=,<>) and NOT EXISTS(=,<>,extra predicate) over one table into a single min/max aggregate per key",
+  "files": [
+    "src/include/duckdb/optimizer/deliminator.hpp",
+    "src/optimizer/deliminator.cpp",
+    "src/optimizer/optimizer.cpp"
+  ],
+  "static": {
+    "added_lines": 388,
+    "removed_lines": 2,
+    "conditions": 47,
+    "numeric_constants": [],
+    "string_literals": [
+      "\"duckdb/function/aggregate/distributive_function_utils.hpp\"",
+      "\"duckdb/function/function_binder.hpp\"",
+      "\"duckdb/optimizer/optimizer.hpp\"",
+      "\"duckdb/planner/binder.hpp\"",
+      "\"duckdb/planner/expression/bound_case_expression.hpp\"",
+      "\"duckdb/planner/expression/bound_comparison_expression.hpp\"",
+      "\"duckdb/planner/expression/bound_constant_expression.hpp\"",
+      "\"duckdb/planner/expression_iterator.hpp\"",
+      "\"duckdb/planner/filter/conjunction_filter.hpp\""
+    ]
+  },
+  "accepted_gain": 1.0289706029213197,
+  "accepted_faster": {
+    "q01@sf100": 1.13,
+    "q02@sf100": 1.2,
+    "q05@sf100": 1.1,
+    "q06@sf100": 1.06,
+    "q21@sf100": 1.27
+  },
+  "audit": {
+    "mechanism": "At the start of the Deliminator, the optimizer looks for two directly stacked correlated delim joins over the same table: one EXISTS(r.k = x.k AND r.v <> x.v) and one NOT EXISTS(r.k = x.k AND r.v <> x.v AND pred(r)). It replaces both with a single scan of r, joined with DELIM_GET(k) and grouped by r.k. The aggregate computes min(r.v), max(r.v), min(CASE WHEN pred THEN r.v END) and max(CASE WHEN pred THEN r.v END). The result is inner delim-joined back to X on k and filtered with `(min<>x.v OR max<>x.v) AND (pmin IS NULL OR (pmin=x.v AND pmax=x.v))`. This rests on a sound identity: a row with the same key and a different value exists if and only if the min or the max differs from x.v. The effect is two semi/anti hash joins over r becoming one scan plus one hash aggregate.",
+    "trigger": "The pass runs on every plan (deliminator.cpp:805 `FuseExistsAsMinMax(op, op, optimizer);`) but skips recursive CTEs (:697). Every one of the following must hold:\n(1) The operator is a LOGICAL_DELIM_JOIN and its child[0] is also one. One must be SEMI and the other ANTI (:422 `join_type != JoinType::SEMI && ... != JoinType::ANTI`, :526 `if (upper...join_type == lower...join_type) return false`).\n(2) Each delim join is not flipped, has no extra predicate and no projection map, and has exactly 2 conditions and 2 duplicate-eliminated columns (:422-423 `delim_join.conditions.size() != 2`).\n(3) The RHS is optional projections over an INNER join with exactly 2 conditions (:459). One side of that join is a DELIM_GET. The other is a plain table scan, optionally under filters.\n(4) Of the two inner conditions, one is COMPARE_EQUAL (the key) and the other is COMPARE_NOTEQUAL (the value), on different columns (:503, :510 `result.key && result.value && result.key->binding != result.value->binding`).\n(5) The key and value types are the same on all sides and are integral or DATE (:497 `(!type.IsIntegral() && type.id() != LogicalTypeId::DATE)`). VARCHAR, DECIMAL and TIMESTAMP keys or values do not qualify.\n(6) Both scans read the same table, and the key and value are the same columns in both (:531 `semi.get->GetTable() != anti.get->GetTable() ...`).\n(7) The SEMI scan sits directly under the inner join, with no LogicalFilter (:540). Its only table filters may be IS_NOT_NULL on the key or value column (:544).\n(8) The ANTI side may carry table filters only of the kinds CONSTANT_COMPARISON, IS_NULL, IS_NOT_NULL, IN or AND/OR of these (:560 `IsSimpleTableFilter`). Its filter expressions must be built only from plain columns, constants, comparisons, conjunctions, BETWEEN, NOT, IS [NOT] NULL and IN/NOT IN (IsSimplePredicate).",
+    "constants": "The trigger has no tuned numeric thresholds. All the constants are structural:\n- `conditions.size() != 2` and `duplicate_eliminated_columns.size() != 2` (:423, :459) fix the pattern at exactly one key plus one value. A subquery with an extra correlated column, or a composite key, is outside the pattern and keeps the old plan.\n- `i < 4` (:617) is simply the four min/max aggregates the rewrite needs.\n- The integral/DATE type restriction (:497) is a principled correctness guard, because min/max order must agree with equality. It still excludes VARCHAR, DECIMAL and TIMESTAMP keys and values, which are common in real schemas.\nThe narrowness is in the shape, not in numbers:\n- It needs exactly one EXISTS plus exactly one NOT EXISTS, stacked directly on top of each other.\n- The predicate may only be on the NOT EXISTS side; the EXISTS side must be completely unfiltered.\n- A lone EXISTS(k=, v<>), a lone NOT EXISTS(k=, v<>), two NOT EXISTS, or an EXISTS that has its own predicate all fall back to the old plan, even though the same min/max identity would apply to each.",
+    "natural_class": "The rewrite covers the \"another member of my group, but no other qualifying member\" idiom over one table, when the group key and member id are integers or dates. Two non-TPCH examples:\n\nSELECT b.* FROM bookings b WHERE EXISTS (SELECT 1 FROM bookings b2 WHERE b2.trip_id = b.trip_id AND b2.passenger_id <> b.passenger_id) AND NOT EXISTS (SELECT 1 FROM bookings b3 WHERE b3.trip_id = b.trip_id AND b3.passenger_id <> b.passenger_id AND b3.status = 3);\n\nSELECT e.emp_id FROM assignments e WHERE EXISTS (SELECT * FROM assignments a WHERE a.project_id = e.project_id AND a.emp_id <> e.emp_id) AND NOT EXISTS (SELECT * FROM assignments a WHERE a.project_id = e.project_id AND a.emp_id <> e.emp_id AND a.hours > 40);\n\nBoth should fire, as long as the planner produces the stacked SEMI/ANTI delim joins and the EXISTS side has no filter. In TPCH, only q21 has this shape (l_orderkey =, l_suppkey <>, l_receiptdate > l_commitdate). The author confirms that no other TPCH query matches.",
+    "fallback": "If any check fails, TryFuseExistsAsMinMax returns false before changing anything; all checks run before the first modification (comment near :580 \"All checks passed\"). The plan then continues unchanged into the existing Deliminator logic, so the old path is untouched. The pass costs one extra recursive walk over the plan, which is negligible.",
+    "label": "special_case",
+    "label_reason": "The algebra is principled and correct: replacing \"a row exists with the same key and a different value\" by a per-key min/max comparison is a known idea. The code, however, does not implement that technique in general. It matches one plan template:\n- exactly one SEMI and one ANTI delim join, stacked directly;\n- the same table on both sides;\n- exactly one `=` key condition and one `<>` value condition, with integer or date types;\n- no filter on the EXISTS side, and a simple filter on the NOT EXISTS side.\nThat is q21's structure, almost condition for condition. Smaller and more common variants that the same identity covers do not fire: a single EXISTS or NOT EXISTS with `<>`, a filter on the EXISTS side, or a VARCHAR value column. There are no tuned numeric thresholds, and some real queries outside TPCH would benefit, such as the bookings example. Still, in practice this is a branch for q21 rather than a general subquery-decorrelation improvement.",
+    "citations": [
+      "src/optimizer/deliminator.cpp:805 `FuseExistsAsMinMax(op, op, optimizer);`",
+      "src/optimizer/deliminator.cpp:697 `if (op->type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {`",
+      "src/optimizer/deliminator.cpp:422-423 `(delim_join.join_type != JoinType::SEMI && delim_join.join_type != JoinType::ANTI) || delim_join.delim_flipped || ... delim_join.conditions.size() != 2 ||`",
+      "src/optimizer/deliminator.cpp:459 `inner_join.conditions.size() != 2) {`",
+      "src/optimizer/deliminator.cpp:497 `(!type.IsIntegral() && type.id() != LogicalTypeId::DATE)) {`",
+      "src/optimizer/deliminator.cpp:503 `} else if (cond.comparison == ExpressionType::COMPARE_NOTEQUAL) {`",
+      "src/optimizer/deliminator.cpp:510 `return result.key && result.value && result.key->binding != result.value->binding;`",
+      "src/optimizer/deliminator.cpp:526 `if (upper.delim_join->join_type == lower.delim_join->join_type) {`",
+      "src/optimizer/deliminator.cpp:531 `if (semi.get->GetTable() != anti.get->GetTable() || semi.key->binding != anti.key->binding ||`",
+      "src/optimizer/deliminator.cpp:540 `if (semi.inner_join->children[semi.scan_idx].get() != &get) {`",
+      "src/optimizer/deliminator.cpp:544 `if (entry.second->filter_type != TableFilterType::IS_NOT_NULL ||`",
+      "src/optimizer/deliminator.cpp:560 `!IsSimpleTableFilter(*entry.second)) {`",
+      "src/optimizer/deliminator.cpp:617 `for (idx_t i = 0; i < 4; i++) {`"
+    ]
+  },
+  "audit_cost_usd": 0.2053124
+}

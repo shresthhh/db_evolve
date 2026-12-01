@@ -1,0 +1,47 @@
+{
+  "id": "E0013",
+  "sha": "9f0323ad3a8414ac07aa0505fe93927046699340",
+  "subject": "E0013: Single-pass vectorised range filter for integer table filters (fused lo/hi, SIMD bitmask, sparse scalar path)",
+  "files": [
+    "src/storage/table/column_segment.cpp"
+  ],
+  "static": {
+    "added_lines": 312,
+    "removed_lines": 15,
+    "conditions": 31,
+    "numeric_constants": [
+      "256"
+    ],
+    "string_literals": []
+  },
+  "accepted_gain": 1.0375102608694424,
+  "accepted_faster": {
+    "q06@sf100": 1.19,
+    "q15@sf100": 1.18,
+    "q20@sf100": 1.11
+  },
+  "audit": {
+    "mechanism": "Integer table filters pushed into the scan used to run one comparison loop per predicate. They are now evaluated as a single inclusive range check, (unsigned)(v - lo) <= (hi - lo). This applies both to a lone comparison (=, <, <=, >, >=) and to two or more such comparisons on the same column inside an AND filter, which are folded into one [lo, hi] range. When the vector is flat and has no incoming selection, 64 rows at a time are compared into a bitmask (SSE2 for 32- and 64-bit types, a portable loop otherwise). The mask is ANDed with the validity word and turned into a selection vector with an 8-bit position lookup table. Otherwise one branchless scalar pass is used. This is the standard branch-free range-predicate technique used in vectorised scan kernels, applied in ColumnSegment::FilterSelection. That function is shared by every pushed-down table filter: plain column scans, row ids, the RLE and dict_fsst dictionary paths, and selectivity-optional filters.",
+    "trigger": "(a) Single comparison: a CONSTANT_COMPARISON table filter on a column of physical type UINT8..UINT64 or INT8..INT64 (column_segment.cpp:753ff calls `IntegerFilterSelection<...>`), where `range.Intersect(comparison_type, predicate)` succeeds. That covers EQUAL, LESSTHAN, GREATERTHAN, LESSTHANOREQUALTO and GREATERTHANOREQUALTO. The `default: return false;` at :366 sends `<>` etc. back to the old FilterSelectionSwitch (:590). (b) Fused: inside CONJUNCTION_AND (:739, `TryFuseRangeFilters(conjunction_and.child_filters, child_idx, physical_type, ...)`), a run of consecutive children that all satisfy three conditions: `filter_type == CONSTANT_COMPARISON` (:535), a non-null constant whose `constant.type().InternalType()` equals the column's physical type (:540), and a range comparison operator. The run must have `end - start >= 2` (:547). Kernel choice: `if (!sel.IsSet() && !vdata.sel->IsSet())` (:514) takes the dense 64-row bitmask path, otherwise the sparse scalar path. Inside the dense path, `#if defined(__SSE2__)` combined with a 4- or 8-byte width picks the SIMD specialisation. The logical types covered by these physical types include INTEGER, BIGINT, DATE (int32), TIMESTAMP (int64), DECIMAL stored as int16/32/64, and rowid. No statistics, cardinalities or plan shapes are checked.",
+    "constants": "64: rows per mask block. It matches the 64-bit validity-mask entry (`mask.GetValidityEntry(row / 64)`) and the uint64 bitmask width, so it comes from the hardware word size and is not tuned. Leftover rows (count % 64) go through a scalar tail loop with the same semantics. 8 / 256: the bit-position lookup table works on 8-bit chunks of the mask. This is a standard bitmask-to-index technique. `end - start < 2`: fusion only fires for at least two comparisons. That is not a tuning knob: a single comparison takes the same range kernel through IntegerFilterSelection. Type limits (NumericLimits Min/Max): exact edge handling, so `< MIN` or `> MAX` marks the range empty. No constant is derived from TPC-H data sizes, selectivities or the schema.",
+    "natural_class": "Any scan with a pushed-down comparison filter on an integer-backed column: dates, timestamps, integer ids, small decimals. Two-sided ranges such as BETWEEN, or a pair of >= and < bounds, benefit most because two passes become one. Examples outside TPC-H: `SELECT count(*) FROM events WHERE ts >= TIMESTAMP '2024-01-01' AND ts < TIMESTAMP '2024-02-01';` and `SELECT avg(price) FROM orders_log WHERE quantity BETWEEN 10 AND 50 AND store_id = 7;`. In the second query the quantity bounds fuse, and store_id = 7 uses the single-comparison range kernel. A plain `WHERE user_id > 1000` on a BIGINT column also takes the new kernel.",
+    "fallback": "The old code runs for these cases, unchanged:\n- Non-range operators such as `<>`: FilterSelectionSwitch<T> (:590).\n- Non-integer physical types (INT128/HUGEINT, FLOAT, DOUBLE, VARCHAR): the existing switch cases from :802 on.\n- AND children that are not constant comparisons, have null constants or a type-mismatched constant, or form a single isolated comparison: the existing per-child FilterSelection recursion, so mixed conjunctions still work.\n\nWithout SSE2 the dense path uses the portable 64-iteration loop, and 8- and 16-bit types always use the portable loop.",
+    "label": "general",
+    "label_reason": "This is a textbook branch-free range-predicate and SIMD bitmask selection kernel. It is gated only on physical type (all 8 integer widths), comparison operator class, and whether a selection vector exists. Its only constants come from the word size and the lookup-table width. Nothing refers to TPC-H schema, data sizes, selectivities or plan shapes. It covers every integer-backed pushed-down range or equality filter, a very broad and natural class. The benchmark gains (q06, q15) come from date and decimal range filters, but any query with such a filter would benefit in the same way.",
+    "citations": [
+      "src/storage/table/column_segment.cpp:333 \"struct IntegerRange {\"",
+      "src/storage/table/column_segment.cpp:366 \"default: return false;\" (non-range ops not fused)",
+      "src/storage/table/column_segment.cpp:514 \"if (!sel.IsSet() && !vdata.sel->IsSet()) {\" (dense vs sparse path)",
+      "src/storage/table/column_segment.cpp:535 \"if (filters[end]->filter_type != TableFilterType::CONSTANT_COMPARISON) {\"",
+      "src/storage/table/column_segment.cpp:540 \"if (constant.IsNull() || constant.type().InternalType() != type) {\"",
+      "src/storage/table/column_segment.cpp:547 \"if (end - start < 2) {\"",
+      "src/storage/table/column_segment.cpp:590 \"FilterSelectionSwitch<T>(vdata, predicate, sel, approved_tuple_count, comparison_type);\" (fallback)",
+      "src/storage/table/column_segment.cpp:739 \"const auto fused = TryFuseRangeFilters(conjunction_and.child_filters, child_idx, physical_type, vdata, sel,\"",
+      "src/storage/table/column_segment.cpp:802 \"case PhysicalType::INT128: {\" (unchanged non-integer paths)",
+      "diff.patch: \"matches &= mask.GetValidityEntry(row / 64);\" (64 = validity word width)",
+      "src/storage/table/column_data.cpp:355 \"ColumnSegment::FilterSelection(sel, result, vdata, filter, filter_state, scan_count, s_count);\" (generic scan caller)",
+      "src/storage/compression/rle.cpp:486 and src/storage/compression/dict_fsst.cpp:199 also call ColumnSegment::FilterSelection"
+    ]
+  },
+  "audit_cost_usd": 0.18091780000000002
+}

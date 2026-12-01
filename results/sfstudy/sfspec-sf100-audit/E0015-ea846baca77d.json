@@ -1,0 +1,61 @@
+{
+  "id": "E0015",
+  "sha": "ea846baca77dd9c2f9d8d8d3939e161c17f1993c",
+  "subject": "E0015: Exact key-range bitmap instead of Bloom filter for bounded integer join keys",
+  "files": [
+    "src/execution/join_hashtable.cpp",
+    "src/execution/operator/join/physical_hash_join.cpp",
+    "src/include/duckdb/planner/filter/bloom_filter.hpp",
+    "src/planner/filter/bloom_filter.cpp"
+  ],
+  "static": {
+    "added_lines": 376,
+    "removed_lines": 5,
+    "conditions": 60,
+    "numeric_constants": [],
+    "string_literals": [
+      "\"Join key out of range of the exact join filter\"",
+      "\"Join key type does not match the type of the exact join filter\"",
+      "\"Probe key type does not match the type of the exact join filter\"",
+      "\"Unsupported type for exact join filter\"",
+      "\"duckdb/common/types/row/tuple_data_layout.hpp\""
+    ]
+  },
+  "accepted_gain": 1.0652220333002211,
+  "accepted_faster": {
+    "q02@sf100": 1.16,
+    "q08@sf100": 1.08,
+    "q09@sf100": 1.35,
+    "q16@sf100": 1.28,
+    "q17@sf100": 1.13,
+    "q20@sf100": 1.07
+  },
+  "audit": {
+    "mechanism": "When a hash join has already decided to push a Bloom filter into the probe-side scan, and the build key is an integer-backed type, the engine now checks whether the build key's runtime range [min, max] is small enough for a direct-address bitmap. If it is, the \"Bloom filter\" becomes an exact bitmap with one bit per possible key value (bit = key - min). Build sets bits straight from the hash table's row layout and skips NULLs. The scan-side probe is a subtract, a clamp of out-of-range keys to a bit that is always zero, and a bit test, with no hashing and no false positives. Zone-map pruning (CheckStatistics) also uses the exact bitmap, checking up to 1M bits word by word, so a row group whose [min, max] has no set bits is skipped. Before, this only worked for ranges of at most 2048 values via hash lookups.",
+    "trigger": "All of these must hold:\n(a) The existing Bloom-filter pushdown already fires. That is the branch at src/execution/operator/join/physical_hash_join.cpp:944: `!has_cast && ht && bloom_filter_condition == optional_idx(filter_idx) && CanUseBloomFilter(context, ht, op, cmp, is_perfect_hashtable)` with `deferred_bloom_filters` set, and min != max (single-value builds get a ConstantFilter instead). The change adds no new conditions for when a filter is pushed; it only changes how the pushed filter is represented.\n(b) Type: src/planner/filter/bloom_filter.cpp:77 `if (min.IsNull() || max.IsNull() || !TypeSupportsExact(min.type()) ...)`. TypeSupportsExact allows DATE, DECIMAL, TIMESTAMP or `type.IsIntegral()`, and TryGetExactKey only accepts physical INT8..INT64 and UINT8..UINT64. HUGEINT, DECIMAL(>18), strings and floats fall back.\n(c) Range and size: bloom_filter.cpp:87 `if (exact_span >= EXACT_MAX_BYTES * 8) return;` and bloom_filter.cpp:92 `if (bytes > std::min(EXACT_MAX_BYTES, std::max(EXACT_MIN_BYTES, number_of_rows * EXACT_MAX_BYTES_PER_KEY))) return;`. The bitmap must be at most 256 MB, and at most max(4 MB, 32 bytes \u00d7 build rows).\n(d) Memory: bloom_filter.cpp:96 `if (bytes > ...GetQueryMaxMemory() / 64) return;`.\nAt probe time the exact path is taken whenever the filter is exact (bloom_filter.cpp:389 `if (this->filter.IsExact())`), and at build time likewise (join_hashtable.cpp:747 `if (bloom_filter.IsExact())`).",
+    "constants": "- EXACT_MIN_BYTES = 4 MB (bloom_filter.cpp:15). Any key range up to about 33.5M values is allowed whatever the build size. This is a round engineering number (cache/memory budget), not a TPCH size. Just above it, the per-key budget decides.\n- EXACT_MAX_BYTES_PER_KEY = 32 (bloom_filter.cpp:17), i.e. 256 bits per build key, against the existing Bloom filter's 12 bits per key (MIN_NUM_BITS_PER_KEY, bloom_filter.cpp:9). This is a density/size trade-off: the bitmap can be about 21\u00d7 larger than the BF. It is a hand-picked ratio, not obviously tuned to TPCH, since TPCH keys are dense and would pass far smaller ratios. A sparser key range falls back to the hashed BF.\n- EXACT_MAX_BYTES = 256 MB (line 16), a hard cap of 2^31 key values, half the old BF's own maximum (MAX_NUM_SECTORS 2^26 words = 512 MB, line 8). Above it, the old BF is used.\n- memory_limit/64 (line 96) is a conservative memory-share guard. With a low memory_limit it falls back.\n- EXACT_MAX_STATS_RANGE = 2^20 bits (line 18) bounds the zone-map scan cost. Wider row-group ranges return NO_PRUNING_POSSIBLE, which is safe.\nNone of these values matches a TPCH cardinality. They are generic size budgets. Just outside every threshold the engine silently uses the unchanged Bloom filter, so the only cost is losing the speedup.",
+    "natural_class": "Any equi hash join whose build-side integer, date or timestamp key spans a range that is dense relative to the number of build keys, and where the existing BF pushdown fires. This covers surrogate or auto-increment keys, a filtered dimension joined to a fact table, and date-key joins. It is the standard \"direct-address / range bitmap join filter\" idea, also used as bitmap semi-join filters in other systems.\nExamples outside TPCH:\n1) `SELECT sum(s.amount) FROM sales s JOIN products p ON s.product_id = p.id WHERE p.category = 'toys';`, where products.id is an INTEGER from 1 to 5M, the build has 50k rows and the bitmap is 625 KB.\n2) `SELECT count(*) FROM events e JOIN sessions x ON e.session_id = x.session_id WHERE x.country = 'DE';` with BIGINT session ids that are roughly sequential.\n3) Joins on a DATE key, e.g. `fact.d = holidays.d`.\nIt does not help joins on sparse keys such as hashed or random 64-bit ids: the span check fails and the old BF is used.",
+    "fallback": "If TrySetExactRange returns early, `exact` stays false (bloom_filter.cpp:76 `exact = false;`). Initialize then takes the original sizing branch (bloom_filter.cpp:300-302, unchanged), InsertHashes uses the original paths (join_hashtable.cpp:750+), and BFTableFilter::Filter, FilterValue and CheckStatistics run their original hash-based code. Joins that never got a BF pushed are completely unaffected.",
+    "label": "general",
+    "label_reason": "The change swaps the representation of an already-pushed join filter for a well-known exact structure (a direct-address bitmap over the key range) whenever the key is integer-backed and the range is affordable. It does not depend on TPCH table names, query shapes or cardinalities. The gating constants (4 MB floor, 32 bytes/key, 256 MB cap, memory_limit/64) are generic memory budgets, and outside them the engine falls back to the unchanged Bloom filter, so the only cost is losing the speedup. TPCH benefits heavily because all its keys are dense integers, but any schema with surrogate keys or date keys gets the same benefit. Two caveats temper this: the 32 bytes/key ratio is hand-picked and was not measured on sparse-key workloads, and the bitmap is zeroed on one thread (author's note), which could cost something for spans near 256 MB on small builds. These are tuning issues, not benchmark-specific branching.",
+    "citations": [
+      "src/execution/operator/join/physical_hash_join.cpp:944 \"CanUseBloomFilter(context, ht, op, cmp, is_perfect_hashtable)\"",
+      "src/execution/operator/join/physical_hash_join.cpp:950 \"ht->GetBloomFilter().TrySetExactRange(context, final_min_max->GetValue(min_idx, 0), ...\"",
+      "src/planner/filter/bloom_filter.cpp:15 \"EXACT_MIN_BYTES = 4ULL << 20\"",
+      "src/planner/filter/bloom_filter.cpp:16 \"EXACT_MAX_BYTES = 256ULL << 20\"",
+      "src/planner/filter/bloom_filter.cpp:17 \"EXACT_MAX_BYTES_PER_KEY = 32\"",
+      "src/planner/filter/bloom_filter.cpp:18 \"EXACT_MAX_STATS_RANGE = 1ULL << 20\"",
+      "src/planner/filter/bloom_filter.cpp:9 \"MIN_NUM_BITS_PER_KEY = 12\"",
+      "src/planner/filter/bloom_filter.cpp:87 \"if (exact_span >= EXACT_MAX_BYTES * 8)\"",
+      "src/planner/filter/bloom_filter.cpp:92 \"if (bytes > std::min(EXACT_MAX_BYTES, std::max(EXACT_MIN_BYTES, number_of_rows * EXACT_MAX_BYTES_PER_KEY)))\"",
+      "src/planner/filter/bloom_filter.cpp:96 \"if (bytes > BufferManager::GetBufferManager(context_p).GetQueryMaxMemory() / 64)\"",
+      "src/planner/filter/bloom_filter.cpp:122 \"if (bit_idx > exact_span) { throw InternalException(...)\"",
+      "src/planner/filter/bloom_filter.cpp:170 \"const auto bit_idx = diff <= span ? diff : span + 1;\"",
+      "src/planner/filter/bloom_filter.cpp:270 \"if (to - from >= EXACT_MAX_STATS_RANGE)\"",
+      "src/planner/filter/bloom_filter.cpp:389 \"if (this->filter.IsExact())\"",
+      "src/planner/filter/bloom_filter.cpp:474 \"if (bf.IsExact()) { return TemplatedCheckExactStatistics(...)\"",
+      "src/execution/join_hashtable.cpp:747 \"if (bloom_filter.IsExact()) { bloom_filter.InsertExactKeys(...)\""
+    ]
+  },
+  "audit_cost_usd": 0.22076
+}

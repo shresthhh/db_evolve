@@ -1,0 +1,81 @@
+{
+  "id": "E0029",
+  "sha": "77ee8f9381eba85b1de3dd35bf22715e43884ff3",
+  "subject": "E0029: E0028 retry: same-table correlated agg -> window, with q02 plan proven unchanged",
+  "files": [
+    "src/optimizer/deliminator.cpp"
+  ],
+  "static": {
+    "added_lines": 308,
+    "removed_lines": 0,
+    "conditions": 56,
+    "numeric_constants": [],
+    "string_literals": [
+      "\"avg\"",
+      "\"duckdb/planner/expression/bound_aggregate_expression.hpp\"",
+      "\"duckdb/planner/expression/bound_window_expression.hpp\"",
+      "\"duckdb/planner/expression_iterator.hpp\"",
+      "\"duckdb/planner/operator/logical_projection.hpp\"",
+      "\"duckdb/planner/operator/logical_window.hpp\"",
+      "\"max\"",
+      "\"min\""
+    ]
+  },
+  "accepted_gain": 1.0289574875968182,
+  "accepted_faster": {
+    "q01@sf1": 1.13,
+    "q04@sf1": 1.08,
+    "q10@sf1": 1.08,
+    "q16@sf1": 1.07,
+    "q17@sf1": 1.71,
+    "q17@sf10": 1.74,
+    "q17@sf100": 1.76,
+    "q17@sf3": 1.43,
+    "q17@sf30": 1.79
+  },
+  "audit": {
+    "mechanism": "For a correlated scalar aggregate over table T, keyed on c, the engine used to scan T a second time, join it to the distinct outer keys (DELIM_GET), aggregate, and join the result back. If the outer block already joins an unfiltered scan of the same T on the same column c, the Deliminator now replaces the DELIM_JOIN. The replacement is WINDOW(agg OVER (PARTITION BY outer key), unbounded frame) over the outer join result, with a projection on top. This removes the second scan, the aggregate and the join.\n\nIt is sound because, for each key in the outer result, the partition holds every T row with that key, each repeated the same number of times (once per matching row of the other side). Only min, max and exact-state avg are accepted, since uniform repetition does not change them. This is the known \"WinMagic\" / subquery-to-window technique, implemented as a rule-based rewrite for one narrow plan shape. There is no cost or cardinality check.",
+    "trigger": "All of the following must hold, or the function returns early. All lines are in src/optimizer/deliminator.cpp.\n\n1. The candidate is still a delim join after normal deliminator work: `candidate.op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN` (102). For this shape that normally means HasSelection(delim_join) found a LOGICAL_FILTER, or a non-IS_NOT_NULL table filter, somewhere in the delim join (73, 420-445). Otherwise the DelimGet join is removed first and the rewrite never sees it.\n2. The join type is SINGLE, LEFT or INNER (191-194), with no projection map and not delim_flipped (187).\n3. `delim_join.conditions.size() != 1 || delim_join.duplicate_eliminated_columns.size() != 1` returns (198). The condition must be = or IS NOT DISTINCT FROM, between bare column refs, and its LHS must be the duplicate-eliminated column (203-212). So there is exactly one correlation column, with no expression or cast.\n4. The RHS is exactly PROJECTION -> AGGREGATE (216-217), with one group and no multiple grouping sets or grouping functions (222). Below it is an INNER single-equality join (227-228) of a DELIM_GET and a plain scan. A HAVING clause, a filter, or any extra join in the subquery fails.\n5. A plain scan has a base table and no table filters, projection ids, sampling or parameters (145-146). A pushed-down predicate on T therefore disables the rewrite, even if it is identical in both blocks.\n6. The LHS root is itself an INNER COMPARISON_JOIN with one `=` between bare columns (266-274). One direct child must be a plain scan of the same table (277-281). The delim key must be one of the two join columns (285), and the subquery's correlation column must be T's outer join column (289). The other child is unrestricted. The rule runs before JOIN_ORDER (optimizer.cpp:181 vs 206), so with three or more outer tables it depends on T being a direct child of the top join in the pre-reordering tree.\n7. The RHS side of the delim condition is the group column (303-306).\n8. Every aggregate is `min`/`max` on a constant-size type (116-118), or `avg` on 8-64-bit integer physical types, which includes decimals stored that way (120-133). It must have one argument and no DISTINCT, FILTER or ORDER BY (112), and be non-volatile (315).\n9. Every column the aggregate reads must also be read by the outer scan of T (MapScanBinding, 170-176 and 324-327). The outer query must reference the aggregated column itself.\n10. RHS projection expressions are non-volatile and reference only the group or aggregate columns (348-364).",
+    "constants": "There are no numeric thresholds and no tuned sizes. The restrictions are structural or type-based:\n\n- Exactly 1 condition, 1 delim column and 1 group (198, 222). This is an implementation simplification, since the technique works for composite keys. A two-column correlation falls back to the old plan.\n- No filters on T (145). Soundness needs equivalent filters on both scans, so requiring none is stricter than needed. The author lists \"Allow identical table_filters on both scans\" as a follow-up. Just outside it, `T.year = 2020` in both blocks takes the old plan.\n- Fixed-size min/max only (118). This is a performance heuristic; the comment says variable-size inputs \"are cheaper to aggregate per group than to window\". No measurement in the issue supports it. VARCHAR min/max falls back.\n- avg on integer physical types of at most 64 bits (122-133). This is a correctness choice to exclude inexact float sums. The state is exact, but Finalize computes double(sum)/double(count), so the `IsRepetitionInsensitive` claim is strictly exact only while the conversions are exact. With r-fold repetition and sums beyond 2^53, the last ulp could in principle differ. I did not reproduce this.\n- sum and count are excluded. This is correct, because repetition changes them, but they are common in correlated subqueries.\n- There is no threshold where one might be expected. Any filter in the delim join satisfies HasSelection, whatever its selectivity. With a barely selective predicate, the window must partition nearly all of T joined to X, where the old plan would hash-aggregate. The issue reports no measurement of that case, so a regression is possible. q17 is the favourable case, with about 1/1000 of parts selected.",
+    "natural_class": "Queries of the form \"rows of T compared with their own group's avg/min/max, for groups chosen by a filter on a joined table\". Examples constructed from the code and not executed:\n\n1) SELECT e.id, e.salary FROM employees e JOIN departments d ON e.dept_id = d.id WHERE d.region = 'EMEA' AND e.salary > (SELECT avg(e2.salary) FROM employees e2 WHERE e2.dept_id = d.id);  -- salary INTEGER or DECIMAL\n\n2) SELECT c.name, v.visit_time FROM visits v JOIN clients c ON v.client_id = c.id WHERE c.tier = 'gold' AND v.visit_time = (SELECT max(v2.visit_time) FROM visits v2 WHERE v2.client_id = c.id);\n\nNatural near-misses that stay on the old path:\n- the same query with salary DOUBLE\n- with e.active = true in both blocks\n- a correlated sum() or count()\n- a two-column correlation\n- an outer block without the second table (its LHS is not a join)\n- an outer block where T is buried below another join\n- max of a column the outer block does not read\n- a subquery that joins T with a second table\n\nWithin TPC-H, reading the rule against the query texts, I expect only q17 to match. q02's subquery has four tables, and q20 uses sum with two correlation keys and a date filter. The author's EXPLAIN confirms q02 does not fire.",
+    "fallback": "If any test fails, the function returns before changing the plan. Expressions are copied before remapping, and the first mutation is at line 379, after the \"All checks passed\" comment at 369. The existing DELIM_JOIN plan is kept, and the prior deliminator loop (65-98) is not modified. The only added cost is a few pointer checks per remaining delim join. There is no runtime fallback: once the rewrite is applied the window plan is final. The existing WINDOW_SELF_JOIN rule (optimizer.cpp:199) runs later and turns such windows into self-joins, but it declines here because the window's child is a join, which its child check does not accept (window_self_join.cpp:101-118). `SET disabled_optimizers='deliminator'` turns the rewrite off together with the rest of the deliminator.",
+    "label": "heuristic",
+    "label_reason": "The technique is principled and published (decorrelation to a window function). The code names no table, column or data size and has no tuned number, and ordinary non-TPC-H queries would trigger it, so it is not a literal query branch.\n\nIt is not \"general\" either. The accepted shape is close to a transcription of q17: exactly two outer relations as seen at the top join, unfiltered T on both sides, one key equal to the join column, one projection over one aggregate, and the aggregated column already read outside. Several of these limits go beyond soundness: single key, no identical filters, no extra subquery joins, T a direct child of the pre-reordering join. Combined, they exclude many realistic correlated-aggregate queries, and I expect q17 is the only TPC-H query that matches. The reported gain is q17 only (108.9 -> 61.3 ms).\n\nThere is also no cost model. Firing depends on the mere presence of some filter (HasSelection) rather than estimated selectivity, and the favourable case is the only one measured. An upstream version would plausibly be accepted with a cost guard and broader matching. This sits at the narrow end of \"heuristic\".",
+    "citations": [
+      "src/optimizer/deliminator.cpp:73 `if (!candidate.joins.empty() && HasSelection(delim_join)) {`",
+      "src/optimizer/deliminator.cpp:102 `if (candidate.op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {`",
+      "src/optimizer/deliminator.cpp:112 `if (aggr.IsDistinct() || aggr.filter || aggr.order_bys || aggr.children.size() != 1) {`",
+      "src/optimizer/deliminator.cpp:116-118 `if (name == \"min\" || name == \"max\") { ... return TypeIsConstantSize(aggr.children[0]->return_type.InternalType());`",
+      "src/optimizer/deliminator.cpp:120 `if (name != \"avg\") {`",
+      "src/optimizer/deliminator.cpp:123 `// integer / decimal inputs have an exact sum state, so the average is unaffected by uniform repetition`",
+      "src/optimizer/deliminator.cpp:145-146 `if (!get.GetTable() || !get.table_filters.filters.empty() || !get.projection_ids.empty() || get.extra_info.sample_options ...`",
+      "src/optimizer/deliminator.cpp:171 `if (outer_ids[i] == inner_ids[inner_binding.column_index]) {` (aggregate input must already be read by the outer scan)",
+      "src/optimizer/deliminator.cpp:187 `if (delim_join.delim_flipped || delim_join.HasProjectionMap()) {`",
+      "src/optimizer/deliminator.cpp:191-193 `case JoinType::SINGLE: case JoinType::LEFT: case JoinType::INNER:`",
+      "src/optimizer/deliminator.cpp:198 `if (delim_join.conditions.size() != 1 || delim_join.duplicate_eliminated_columns.size() != 1) {`",
+      "src/optimizer/deliminator.cpp:216-217 `rhs.type != LogicalOperatorType::LOGICAL_PROJECTION || rhs.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY`",
+      "src/optimizer/deliminator.cpp:222 `if (aggr.groups.size() != 1 || aggr.grouping_sets.size() > 1 || ...`",
+      "src/optimizer/deliminator.cpp:227 `if (sub_join.join_type != JoinType::INNER || sub_join.conditions.size() != 1 ||`",
+      "src/optimizer/deliminator.cpp:266 `if (lhs.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {`",
+      "src/optimizer/deliminator.cpp:270-271 `outer_join.join_type != JoinType::INNER || outer_join.conditions.size() != 1 || outer_join.conditions[0].comparison != ExpressionType::COMPARE_EQUAL`",
+      "src/optimizer/deliminator.cpp:278-279 `auto scan = GetPlainTableScan(*outer_join.children[side]); if (!scan || !IsSameTableScan(*scan, *inner_scan)) {`",
+      "src/optimizer/deliminator.cpp:285 `if (outer_key.binding != scan_key && outer_key.binding != other_key) {`",
+      "src/optimizer/deliminator.cpp:289 `if (!MapScanBinding(*inner_scan, *scan, inner_key, mapped_key) || mapped_key != scan_key) {`",
+      "src/optimizer/deliminator.cpp:315 `if (!IsRepetitionInsensitiveAggregate(bound_aggr) || bound_aggr.children[0]->IsVolatile()) {`",
+      "src/optimizer/deliminator.cpp:338-340 `window_expr->partitions.push_back(outer_key.Copy()); window_expr->start = WindowBoundary::UNBOUNDED_PRECEDING; window_expr->end = WindowBoundary::UNBOUNDED_FOLLOWING;`",
+      "src/optimizer/deliminator.cpp:348 `if (expr->IsVolatile()) {`",
+      "src/optimizer/deliminator.cpp:369 `// All checks passed: build PROJECTION(WINDOW(LHS)), reusing the aggregate's table indexes`",
+      "src/optimizer/deliminator.cpp:379 `window->children.push_back(std::move(delim_join.children[0]));` (first plan mutation)",
+      "src/optimizer/deliminator.cpp:420-445 `bool Deliminator::HasSelection` ... `case LogicalOperatorType::LOGICAL_FILTER: return true;` (any filter, no selectivity)",
+      "src/optimizer/optimizer.cpp:181 `RunOptimizer(OptimizerType::DELIMINATOR` before optimizer.cpp:206 `RunOptimizer(OptimizerType::JOIN_ORDER`",
+      "src/optimizer/optimizer.cpp:199 `RunOptimizer(OptimizerType::WINDOW_SELF_JOIN`",
+      "src/optimizer/window_self_join.cpp:101-118 `bool WindowSelfJoinOptimizer::CanOptimize(const LogicalOperator &op)` accepts only GET/PROJECTION/AGGREGATE/DUMMY_SCAN/FILTER-type children, then `default: break; } return false;`",
+      "extension/core_functions/aggregate/algebraic/avg.cpp (IntegerAverageOperation::Finalize) `target = double(state.value) / divident;`",
+      "extension/tpch/dbgen/queries/q17.sql `AND l_quantity < ( SELECT 0.2 * avg(l_quantity) FROM lineitem WHERE l_partkey = p_partkey)`",
+      "extension/tpch/dbgen/queries/q02.sql subquery `FROM partsupp, supplier, nation, region`",
+      "extension/tpch/dbgen/queries/q20.sql `0.5 * sum(l_quantity)` with `l_partkey = ps_partkey AND l_suppkey = ps_suppkey`",
+      ".dbe/review/issue.md `q17: 108.9 -> 61.3 ms (-43.7%)`, `Allow identical table_filters on both scans`"
+    ]
+  },
+  "audit_cost_usd": 0.5515184000000001
+}

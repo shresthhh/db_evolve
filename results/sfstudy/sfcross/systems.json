@@ -1,0 +1,20 @@
+{
+  "systems": {
+    "v0": "069cc9f9b5be802405797faecc284961b07c70ef",
+    "sf1": "20e9e2f4e4892f7f5eb3f1a235f11ea158ecd90b",
+    "sf10": "ef48f3df0e66642513d0870cfbf61d9aafcbdacb",
+    "sf100": "3745f993719330534ca2f274777e544a805cb652",
+    "sf3": "b1c53c48878ed53bbc2d2afc4f942b5e88e17ce9",
+    "sf30": "2fb170ecc089e94f1c95a436fd36a18169b17e89",
+    "sfjoint": "70553360e8a3c9340c3507e22271e1ed044266fa"
+  },
+  "unchanged_from_v0": [],
+  "runs": [
+    "sfspec-sf1",
+    "sfspec-sf10",
+    "sfspec-sf100",
+    "sfspec-sf3",
+    "sfspec-sf30",
+    "sfjoint"
+  ]
+}

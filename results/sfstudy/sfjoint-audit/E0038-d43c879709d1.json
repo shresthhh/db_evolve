@@ -1,0 +1,70 @@
+{
+  "id": "E0038",
+  "sha": "d43c879709d104fcaa50aa996daacc842608fd3c",
+  "subject": "E0038: Bloom filter on one equality key of multi-key equi-joins",
+  "files": [
+    "src/execution/join_hashtable.cpp",
+    "src/execution/operator/join/physical_hash_join.cpp",
+    "src/include/duckdb/execution/join_hashtable.hpp"
+  ],
+  "static": {
+    "added_lines": 45,
+    "removed_lines": 6,
+    "conditions": 4,
+    "numeric_constants": [],
+    "string_literals": []
+  },
+  "accepted_gain": 1.0126414804162536,
+  "accepted_faster": {
+    "q09@sf10": 1.18,
+    "q09@sf100": 1.12,
+    "q09@sf3": 1.26,
+    "q12@sf1": 1.06,
+    "q20@sf10": 1.23,
+    "q20@sf100": 1.26,
+    "q20@sf3": 1.07,
+    "q20@sf30": 1.22
+  },
+  "audit": {
+    "mechanism": "When a hash join has several conditions and all are plain `=`, DuckDB can now build a bloom filter (BF) over ONE of the key columns. It pushes that BF as a dynamic filter into the probe-side table scan. Previously `conditions.size() == 1` was required, so composite-key joins only pushed min/max range filters and, for tiny builds, IN-list filters. During hash-table finalize the engine gathers the chosen key from the materialised build rows, rehashes it alone and inserts it, because the stored row hash combines all keys. The key is the first equality condition, in condition order, that has a usable probe column. Key selectivity is not considered. The BF cannot see the key combination, so it has false positives at the composite level. It only avoids probe work and never decides matches, because the hash join still checks all keys.",
+    "trigger": "All of the following must hold.\n\nNEW conditions:\n1. Every condition is COMPARE_EQUAL. `CanUseBloomFilter` starts from `cmp == COMPARE_EQUAL` and rejects `if (ht->conditions.size() > 1 && cond.comparison != ExpressionType::COMPARE_EQUAL)` (physical_hash_join.cpp:785-790). Joins that mix `=` with `<>` or `<`, or with IS NOT DISTINCT FROM, get no BF.\n2. Only one key per join gets a BF: `bf_condition_idx == INVALID_INDEX || bf_condition_idx == condition_idx` (physical_hash_join.cpp:919-920). The first eligible key in `filter_idx` order wins.\n3. The build-side insert runs only for `bloom_filter.IsInitialized() && conditions.size() > 1` (join_hashtable.cpp:818).\n\nINHERITED conditions, unchanged by this diff:\n4. `build_side_has_filter`: any pushed table filter, FILTER or TOP_N anywhere in the build subtree, or a DELIM_GET build (join_filter_pushdown_optimizer.cpp:184-203, 304-309).\n5. `build_to_probe_ratio > 1.0`, where the ratio is estimated probe cardinality / actual build count (physical_hash_join.cpp:794-799).\n6. No perfect hash table (physical_hash_join.cpp:777). Perfect HJ needs a single key anyway (D_ASSERT at 1031).\n7. The probe column's storage type equals the key type: `has_cast` is false (physical_hash_join.cpp:915-921).\n8. The key's min and max are non-NULL and differ. Min==max pushes a constant filter instead and the BF is offered to the next key (physical_hash_join.cpp:862-879).\n9. The join is not external. FinalizeFilters is called only on the in-memory path (physical_hash_join.cpp:975-1005, 1036-1038).\n10. The join type is not MARK/SINGLE/LEFT/OUTER/ANTI/RIGHT_ANTI/RIGHT_SEMI (join_filter_pushdown_optimizer.cpp:207-219).\n11. The probe side leads to a scan through supported operators, and ALL pushable keys must trace to the same LogicalGet (`if (filter.probe_column_index.table_index != get.table_index) return;`, join_filter_pushdown_optimizer.cpp:127-131). Composite keys spanning two probe tables get nothing.\n\nThere is no test on table, column name, scale or key type beyond the inherited nested/INTERVAL exclusions.",
+    "constants": "The diff adds no tuned numeric constant. `conditions.size() > 1` is a structural test.\n\nInherited constants:\n- Probe/build ratio `> 1.0` (physical_hash_join.cpp:796). A natural break-even rule, not tuned to this workload. At or below 1 there is no BF. It was set for single-key builds, where the stored hash is free to reuse. A multi-key build adds a gather plus hash per row, and the ratio was not re-derived for that cost. The numerator is an optimizer estimate.\n- `BF_THRESHOLD = 0.25f`, `BF_CHECK_N = 75` (selectivity_optional_filter.hpp:52-53). Existing engine values. After 75 vectors per filter state, the BF is paused if >=25% of tuples pass (selectivity_optional_filter.cpp:37-40). This limits probe-side loss from a poor key. It does not recover build cost.\n- BF sizing of 12 bits/key, 4 bits set per hash, 2^26 sectors max (bloom_filter.cpp:7-12). Existing. Sizing uses the row count, so duplicate single-key values oversize the filter.\n- `dynamic_or_filter_threshold` only governs the IN filter, which can coexist with the BF in this code.\n\nAn untuned implicit choice matters more: first-eligible-key selection. If the first key is unselective and the second selective, the BF is built, rejected at runtime, and the second key never gets one.",
+    "natural_class": "Equi-joins on composite keys (fact-to-fact, multi-tenant, bridge tables, (date, store, item) keys) where a filtered smaller build meets a larger scanned probe table and the first key by itself is selective.\n\nExample 1, multi-tenant data:\nSELECT e.* FROM events e JOIN sessions s ON e.session_id = s.session_id AND e.tenant_id = s.tenant_id WHERE s.country = 'NZ' AND s.duration > 3600;\nA BF on sessions.session_id is pushed into the events scan, given the planner builds on sessions, session_id comes first and the types match.\n\nExample 2, TPC-DS-like returns:\nSELECT sum(ss.net_paid) FROM store_sales ss JOIN store_returns sr ON ss.ticket_number = sr.ticket_number AND ss.item_sk = sr.item_sk WHERE sr.reason_sk = 5;\nA BF on ticket_number is pushed into store_sales.\n\nSemi-joins from `(a,b) IN (SELECT ...)` with a filter in the subquery also qualify. If tenant_id came first in example 1 and nearly all tenants occur on the build side, the query would likely pay build cost and gain nothing. I constructed these from the code and did not run them.",
+    "fallback": "If the new all-equality test fails, behaviour is as before: min/max and small-build IN dynamic filters are still pushed and the join runs normally with no BF. Single-condition joins keep reusing the stored hash (`conditions.size() == 1`, join_hashtable.cpp:750) and key index 0. The one added cost outside the trigger is an unused HASH Vector in Finalize plus a loop over conditions, both negligible. Inside the trigger, the BF is a SelectivityOptionalFilter and pauses itself when it passes >=25%. The build-side gather, hash and insert are not recoverable in that case. External joins and perfect hash joins get no BF. NULL handling follows `!ht.NullValuesAreEqual(key_idx)`.",
+    "label": "general",
+    "label_reason": "Pushing a single-column BF from a composite-key join (sideways information passing) is a standard technique. The change lifts an artificial single-key limit using a purely structural condition (all `=`, more than one). It adds no tuned threshold and no schema, type or shape match, and reuses existing guards and runtime self-disable.\n\nReservations:\n- Author-reported gains concentrate on q09 (-15% and -21%) and q20 (-17% and -28%) at sf10. The author calls the full run's broad 5-12% gains \"not believable\" as an effect of this change. The motive is therefore benchmark-driven even though the condition is not. I did not rerun timings.\n- The first-eligible-key rule is arbitrary. It benefits a query only if the plan's condition order puts a selective key first. The author names most-selective-key selection as follow-up.\n- The inherited ratio > 1 guard ignores the extra gather and hash cost of multi-key builds. Memory of nearby work in this repo suggests BF build cost can hurt some shapes, but nothing here measures multi-key regressions outside TPCH.\n- The author had no valid result check below sf10, and the diff adds no regression test.\n- The retained comment still says BF is only supported for a single equality key and that \"Additional non-equality conditions are fine\" (physical_hash_join.cpp:781-783). The code rejects multi-condition joins with any non-equality, so the comment is misleading.\n\nI see a key-selection heuristic with no cost model, but not a workload-tuned gate, so \"general\" rather than \"heuristic\".",
+    "citations": [
+      "src/execution/operator/join/physical_hash_join.cpp:785 `bool can_use_bf = cmp == ExpressionType::COMPARE_EQUAL;`",
+      "src/execution/operator/join/physical_hash_join.cpp:787 `if (ht->conditions.size() > 1 && cond.comparison != ExpressionType::COMPARE_EQUAL) {`",
+      ".dbe/review/diff.patch (removed line) `const bool can_use_bf = ht->conditions.size() == 1 && cmp == ExpressionType::COMPARE_EQUAL;`",
+      "src/execution/operator/join/physical_hash_join.cpp:782 `Additional non-equality conditions are fine` (stale comment)",
+      "src/execution/operator/join/physical_hash_join.cpp:777 `if (is_perfect_hashtable) {`",
+      "src/execution/operator/join/physical_hash_join.cpp:796 `const bool probe_larger_then_build = build_to_probe_ratio > 1.0;`",
+      "src/execution/operator/join/physical_hash_join.cpp:799 `return can_use_bf && build_side_has_filter && probe_larger_then_build;`",
+      "src/execution/operator/join/physical_hash_join.cpp:805 `const auto key_idx = ht.GetBloomFilterKeyIndex();`",
+      "src/execution/operator/join/physical_hash_join.cpp:806 `auto filters_null_values = !ht.NullValuesAreEqual(key_idx);`",
+      "src/execution/operator/join/physical_hash_join.cpp:812 `auto opt_bf_filter = make_uniq<SelectivityOptionalFilter>(`",
+      "src/execution/operator/join/physical_hash_join.cpp:862 `if (min_val.IsNull() || max_val.IsNull()) {`",
+      "src/execution/operator/join/physical_hash_join.cpp:873 `if (Value::NotDistinctFrom(min_val, max_val)) {`",
+      "src/execution/operator/join/physical_hash_join.cpp:916 `bool has_cast = condition_type != pushdown_column.storage_type;`",
+      "src/execution/operator/join/physical_hash_join.cpp:919 `const bool bf_key_available = bf_condition_idx == DConstants::INVALID_INDEX ||`",
+      "src/execution/operator/join/physical_hash_join.cpp:925 `ht->SetBloomFilterKeyIndex(ht->conditions.size() > 1 ? condition_idx : 0);`",
+      "src/execution/operator/join/physical_hash_join.cpp:975 `if (sink.external) {` (returns at 1005 before FinalizeFilters at 1037)",
+      "src/execution/join_hashtable.cpp:750 `if (bloom_filter.IsInitialized() && conditions.size() == 1) {`",
+      "src/execution/join_hashtable.cpp:818 `const bool single_key_bf = bloom_filter.IsInitialized() && conditions.size() > 1;`",
+      "src/execution/join_hashtable.cpp:833 `data_collection->Gather(chunk_state.row_locations, sel, count, key_idx, key_v, sel, nullptr);`",
+      "src/execution/join_hashtable.cpp:834 `VectorOperations::Hash(key_v, bf_key_hashes, count);`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:128 `if (filter.probe_column_index.table_index != get.table_index) {`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:215 `// cannot generate join filters for these join types`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:309 `pushdown_info->build_side_has_filter = IsFiltering(join.children[1]);`",
+      "src/include/duckdb/planner/filter/selectivity_optional_filter.hpp:52 `static constexpr float BF_THRESHOLD = 0.25f;`",
+      "src/include/duckdb/planner/filter/selectivity_optional_filter.hpp:53 `static constexpr idx_t BF_CHECK_N = 75;`",
+      "src/planner/filter/selectivity_optional_filter.cpp:38 `if (GetSelectivity() >= selectivity_threshold) {`",
+      "src/planner/filter/bloom_filter.cpp:8 `static constexpr idx_t MIN_NUM_BITS_PER_KEY = 12;`",
+      ".dbe/review/issue.md `The key is chosen by condition order (the first equality condition with a pushdown column), not by selectivity.`",
+      ".dbe/review/issue.md `That is not believable as an effect of this change.`",
+      ".dbe/review/issue.md `So I have no valid result check, and no timing, for sf1/sf3.`"
+    ]
+  },
+  "audit_cost_usd": 0.5410374
+}

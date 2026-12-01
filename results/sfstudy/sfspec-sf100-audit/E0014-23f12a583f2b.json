@@ -1,0 +1,49 @@
+{
+  "id": "E0014",
+  "sha": "23f12a583f2b18697bf5b2e609d8f9e0ddbda632",
+  "subject": "E0014: Direct-address found bits for RIGHT_ANTI joins on one bounded integer key (no pointer table, no Bloom filter)",
+  "files": [
+    "src/execution/operator/join/perfect_hash_join_executor.cpp",
+    "src/include/duckdb/execution/operator/join/perfect_hash_join_executor.hpp"
+  ],
+  "static": {
+    "added_lines": 224,
+    "removed_lines": 4,
+    "conditions": 38,
+    "numeric_constants": [
+      "134217728",
+      "65536"
+    ],
+    "string_literals": [
+      "\"Type not supported for perfect hash join\""
+    ]
+  },
+  "accepted_gain": 1.040332201288284,
+  "accepted_faster": {
+    "q22@sf100": 1.9
+  },
+  "audit": {
+    "mechanism": "For a hash join of type RIGHT_ANTI on one integer equality key, the engine no longer builds a pointer table or uses a Bloom filter when the build side's actual key range is small enough. It allocates a bitmap with one bit per key value in [build_min, build_max]. Each probe row sets the bit for its key with a relaxed atomic fetch_or and emits nothing. Afterwards, during the full-outer scan, each build row's key bit is copied into that row's \"found\" byte, and the existing ScanFullOuter code outputs the rows that were never found. In effect it is a direct-address semi-join bitmap, a standard technique for dense integer domains, applied to the \"build rows not matched by the probe\" case.",
+    "trigger": "The new path is taken in PhysicalHashJoin::Finalize (physical_hash_join.cpp:1050 `CanDoPerfectHashJoin(*this, min, max)`) when all of these hold:\n(1) The perfect-HJ path was not already chosen from static stats (`if (perfect_join_statistics.is_build_small) return true;` perfect_hash_join_executor.cpp:67).\n(2) `op.join_type == JoinType::RIGHT_ANTI`, `op.conditions.size() == 1`, the comparison is `COMPARE_EQUAL` and the key type is integer (`TypeIsInteger(key_type.InternalType())`) (perfect_hash_join_executor.cpp:73-76).\n(3) `ht.Count() != 0` and min/max are not NULL (perfect_hash_join_executor.cpp:155). Because the build is non-empty, the decision is only made at Finalize. The sink constructor call (physical_hash_join.cpp:149) always gets false for RIGHT_ANTI.\n(4) min/max must be the real build min/max from join filter pushdown (`if (filter_pushdown && !sink.skip_filter_pushdown && ht.Count() > 0) { filter_min_max = ...FinalizeMinMax`, physical_hash_join.cpp:1040-1043). Otherwise the type's MinimumValue/MaximumValue is used (physical_hash_join.cpp:1045-1046), the range is too large, and the check fails.\n(5) `build_range < MAX_MARK_SIZE (134217728)` (perfect_hash_join_executor.cpp:166,169).\n(6) `range < MaxValue(ht.Count() * 64, 65536)` (perfect_hash_join_executor.cpp:167-173).\nWhether the optimizer produces RIGHT_ANTI at all depends on the planner putting the smaller side on the build: an ANTI join with a large probe side gets flipped. The author's notes confirm small tests yield ANTI, not RIGHT_ANTI.",
+    "constants": "MAX_MARK_SIZE = 134217728 = 2^27 bits, a 16 MB bitmap (perfect_hash_join_executor.cpp:166). This is a memory cap, not a workload size. It matches the 2^27-slot cap of the earlier dense RIGHT perfect-HJ change in this project. sf10 customer keys (1.5M) sit far below it, so it does not gate the benchmark. Builds with a key range of 2^27 or more fall back to the normal hash join.\nMAX_MARK_SIZE_PER_TUPLE = 64 (line 167). The code comment explains it: 64 bits per tuple keeps the bitmap no larger than the pointer table, which has one 64-bit entry per tuple. That makes it a principled memory-parity bound. Builds sparser than 1 key per 64 values fall back to the regular hash table plus Bloom filter path.\nSMALL_MARK_SIZE = 65536 bits = 8 KB (line 168). This is a floor so that tiny builds with small ranges always qualify. It is an arbitrary round number, and it is harmless.\nNone of the constants look fitted to TPC-H sizes. Just outside the bounds, the engine uses the unchanged hash join, so the cost is only the lost speedup.",
+    "natural_class": "The path applies to any NOT EXISTS / NOT IN-style anti join where (a) the planner builds on the outer (preserved) side, which makes it RIGHT_ANTI, (b) there is a single integer equi-key, and (c) the preserved side's keys are reasonably dense, at least 1 per 64 values, with a range under 2^27. Typical surrogate or serial keys satisfy (c).\nExamples:\n`SELECT u.id, u.name FROM users u WHERE u.signup_date > '2024-01-01' AND NOT EXISTS (SELECT 1 FROM events e WHERE e.user_id = u.id);` (a small filtered users table built, a big events table probed)\n`SELECT p.product_id FROM products p WHERE p.product_id NOT IN (SELECT s.product_id FROM sales s WHERE s.product_id IS NOT NULL);`\n`SELECT a.* FROM accounts a ANTI JOIN logins l ON a.account_id = l.account_id;`\nThese are common shapes, such as \"find users with no orders\" or orphan detection.",
+    "fallback": "When any condition fails, CanDoPerfectHashJoin returns false for RIGHT_ANTI (perfect_hash_join_executor.cpp:79-81 `mark_keys_only = CanMarkFoundKeys(min, max); return mark_keys_only;`). The join then runs as the ordinary hash join with its usual Bloom filter and min/max pushdown, exactly as before the change. Before this commit, RIGHT_ANTI was always excluded from the perfect-HJ path (the old condition only allowed INNER and RIGHT). Inside the new path:\n- NULL and out-of-range probe keys are skipped (lines 476-481 `return slot <= build_range;` and the validity checks).\n- NULL build keys keep found=false.\n- ScanFullOuter is unchanged (physical_hash_join.cpp:1575).\n- INNER and RIGHT perfect-HJ behaviour is unchanged, guarded by `if (mark_keys_only)` at lines 188, 393 and 456.",
+    "label": "general",
+    "label_reason": "This is a textbook direct-address bitmap for anti joins over a bounded integer domain. The gate is natural: one integer equi-key, the observed build min/max, and range bounds justified by memory parity with the pointer table (64 bits per tuple) plus a 16 MB absolute cap. Nothing refers to TPC-H schema, data sizes or query shapes, and every miss falls back to the old hash join. A few limits apply:\n- It only fires when the optimizer has already chosen RIGHT_ANTI and join filter pushdown supplied the real min/max, so coverage is narrower than \"all anti joins\".\n- In this benchmark it is visible only in q22.\n- The reported -42% is from one sf10 query with a few hot runs.\nThese narrow its reach, but they do not make it benchmark-specific.",
+    "citations": [
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:73 `op.join_type != JoinType::RIGHT && op.join_type != JoinType::RIGHT_ANTI`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:78-81 `if (op.join_type == JoinType::RIGHT_ANTI) { mark_keys_only = CanMarkFoundKeys(min, max); return mark_keys_only; }`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:155 `if (ht.Count() == 0 || min.IsNull() || max.IsNull()) return false;`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:166-168 `MAX_MARK_SIZE = 134217728; MAX_MARK_SIZE_PER_TUPLE = 64; SMALL_MARK_SIZE = 65536;`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:173 `if (range >= MaxValue(ht.Count() * MAX_MARK_SIZE_PER_TUPLE, SMALL_MARK_SIZE)) return false;`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:188-192 `if (mark_keys_only) { ... found_match = ...Allocate(mark_bytes); memset(...); PinHashTable(); return true; }`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:393-396 `if (mark_keys_only) { MarkFoundKeysSwitch(keys_vec, keys_count); return OperatorResultType::NEED_MORE_INPUT; }`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:481 `return slot <= build_range;`",
+      "src/execution/operator/join/perfect_hash_join_executor.cpp:548 `word.fetch_or(bit, std::memory_order_relaxed);`",
+      "src/execution/operator/join/physical_hash_join.cpp:1040-1046 `if (filter_pushdown && !sink.skip_filter_pushdown && ht.Count() > 0) { filter_min_max = ...FinalizeMinMax ... } else if (...) { min = Value::MinimumValue(...)`",
+      "src/execution/operator/join/physical_hash_join.cpp:1050 `auto use_perfect_hash = sink.perfect_join_executor->CanDoPerfectHashJoin(*this, min, max);`",
+      "src/execution/operator/join/physical_hash_join.cpp:1575 `sink.perfect_join_executor->TransferFoundMatches(full_outer_chunk_idx_from, full_outer_chunk_idx_to);`"
+    ]
+  },
+  "audit_cost_usd": 0.20823
+}

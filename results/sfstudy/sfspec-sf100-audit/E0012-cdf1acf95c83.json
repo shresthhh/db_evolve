@@ -1,0 +1,70 @@
+{
+  "id": "E0012",
+  "sha": "cdf1acf95c8381d6e52e526da52de7b9df9911e3",
+  "subject": "E0012: Group-key dictionary ids: intern wide dimension group keys on the join build side for DISTINCT aggregates",
+  "files": [
+    "src/function/scalar/CMakeLists.txt",
+    "src/function/scalar/group_key_dictionary_functions.cpp",
+    "src/include/duckdb/function/scalar/group_key_dictionary_functions.hpp",
+    "src/include/duckdb/optimizer/group_key_dictionary.hpp",
+    "src/optimizer/CMakeLists.txt",
+    "src/optimizer/group_key_dictionary.cpp",
+    "src/optimizer/optimizer.cpp"
+  ],
+  "static": {
+    "added_lines": 801,
+    "removed_lines": 0,
+    "conditions": 73,
+    "numeric_constants": [],
+    "string_literals": [
+      "\"Too many distinct group keys\"",
+      "\"Unsupported type for group key dictionary\"",
+      "\"__internal_group_key_decode\"",
+      "\"__internal_group_key_encode\"",
+      "\"duckdb/common/atomic.hpp\"",
+      "\"duckdb/common/bit_utils.hpp\"",
+      "\"duckdb/common/mutex.hpp\"",
+      "\"duckdb/common/vector_operations/vector_operations.hpp\"",
+      "\"duckdb/execution/expression_executor_state.hpp\"",
+      "\"duckdb/function/scalar/group_key_dictionary_functions.hpp\"",
+      "\"duckdb/function/scalar_function.hpp\"",
+      "\"duckdb/optimizer/column_binding_replacer.hpp\"",
+      "\"duckdb/optimizer/column_lifetime_analyzer.hpp\"",
+      "\"duckdb/optimizer/group_key_dictionary.hpp\"",
+      "\"duckdb/optimizer/optimizer.hpp\"",
+      "\"duckdb/planner/binder.hpp\"",
+      "\"duckdb/planner/expression.hpp\"",
+      "\"duckdb/planner/expression/bound_aggregate_expression.hpp\"",
+      "\"duckdb/planner/expression/bound_columnref_expression.hpp\"",
+      "\"duckdb/planner/expression/bound_function_expression.hpp\""
+    ]
+  },
+  "audit": {
+    "mechanism": "A new optimizer pass (GroupKeyDictionaryOptimizer) runs right after the common-subplan optimizer. It targets a GROUP BY whose group columns all come from the build side of an inner equi-join and whose aggregates are all DISTINCT. A projection is added on the build side that maps each tuple of group values to a dense UINTEGER id, using a sharded, mutex-locked global hash dictionary plus a 32K-entry per-thread cache. The join then carries this 4-byte id through to the aggregate instead of the wide (string) keys. The aggregate, including its DISTINCT sub-hash-tables, groups on the id. A projection above the aggregate turns the ids back into the original values, so values are only looked up for the final groups. This is group-key interning / late materialisation of group keys, a known technique.",
+    "trigger": "The pass walks every LOGICAL_AGGREGATE_AND_GROUP_BY that is not the plan root, and skips plans under LOGICAL_PREPARE (group_key_dictionary.cpp:32 `op->type == LogicalOperatorType::LOGICAL_PREPARE`, :39 `op.get() != &root`). Conditions in CanRewriteAggregate:\n- Exactly one grouping set equal to all groups, no GROUPING(), and at most 64 groups (MAX_KEYS).\n- Every group is a plain BOUND_COLUMN_REF whose type is a non-collated VARCHAR, an integral type of at most 8 bytes, or DATE (functions.cpp:422-429).\n- At least one group is VARCHAR, and the summed physical width is at least 24 bytes (:72 `if (!has_string || width < GROUP_KEY_DICTIONARY_MIN_WIDTH)`). VARCHAR counts as 16 bytes (string_t), so one string plus a BIGINT, or two strings, qualifies; one string plus an INTEGER (20 bytes) does not.\n- Every aggregate is DISTINCT, with no FILTER, no ORDER BY, not volatile, not order-dependent, not referencing a group column, and with fixed-size argument types only (:80 `if (!bound_aggr.IsDistinct() || bound_aggr.filter || ...`). So `count(DISTINCT varchar_col)` does not qualify.\n\nConditions in FindJoin, walking down from the aggregate:\n- Only LOGICAL_FILTER and LOGICAL_COMPARISON_JOIN may appear on the path, and none of them may reference a group column.\n- Each join needs no extra predicate, no delim columns, and at least one equality (:129).\n- MARK/SEMI/ANTI joins are passed through on the probe side (:135-138).\n- The target is the first INNER join whose build child (children[1]) produces every group binding (:143 `ProducesAll(*join.children[1], group_bindings)`). If the groups are not there, the walk continues down the probe side.\n- The probe side must be estimated at least 4x larger than the build side (:150 `if (build_cardinality > probe_cardinality / GROUP_KEY_DICTIONARY_MIN_RATIO) return nullptr;`).",
+    "constants": "- GROUP_KEY_DICTIONARY_MIN_WIDTH = 24 (group_key_dictionary.cpp:20). The comment says \"below this an id does not save enough\", but no measurement is given. A single VARCHAR group (16 bytes) or VARCHAR+INT32 (20 bytes) is excluded. It is a plausible cost-model cutoff, but it is not derived from anything, and it happily admits TPCH q16's (p_brand, p_type, p_size) at 36 bytes.\n- GROUP_KEY_DICTIONARY_MIN_RATIO = 4 (:22): the probe side must be estimated at least 4x the build. It is meant to cover the cost of encoding every build row. The value is an unmeasured round number. At a ratio of 3.9x the rewrite is skipped and the old plan runs. The decision rests on cardinality estimates, so it can flip with estimation error.\n- MAX_KEYS = 64 comes from the 64-bit NULL mask in each dictionary row. It is a representation limit, not a tuning value.\n- SHARD_BITS = 6 (64 shards), CACHE_SIZE = 2^15 (functions.cpp:23, :214) and MAX_ROWS = 2^32-1 are implementation sizing for concurrency and the id width. They do not affect whether the path is taken. Above 2^32-1 distinct keys the query throws OutOfRangeException (\"Too many distinct group keys\") instead of falling back.\n- The DISTINCT-only restriction is not a number, but it is the most restrictive gate. The same interning would also help non-DISTINCT aggregates grouped by wide dimension strings. Limiting it to DISTINCT looks shaped by the query that benefited (q16, -30..-38% per the memory notes).",
+    "natural_class": "Star-schema queries that group a large fact table by several descriptive dimension attributes (at least one string, 24+ bytes in total), where every aggregate is a DISTINCT over narrow fact columns and the dimension is the build side of an inner equi-join at least 4x smaller than the probe side. Filters, and SEMI/ANTI/MARK joins (e.g. from NOT IN / EXISTS) on the probe side, are allowed in between. Non-TPCH examples:\n- `SELECT c.country, c.city, count(DISTINCT o.product_id) FROM orders o JOIN customers c ON o.customer_id = c.id WHERE o.ts >= DATE '2024-01-01' GROUP BY c.country, c.city;`\n- `SELECT p.category, p.brand_name, count(DISTINCT s.store_id), count(DISTINCT s.customer_id) FROM sales s JOIN products p ON s.product_id = p.id GROUP BY p.category, p.brand_name;`\nThe path is not taken for:\n- grouping by a single string column (e.g. `GROUP BY c.city`);\n- any non-DISTINCT aggregate in the list (e.g. `count(DISTINCT x), sum(y)`);\n- `count(DISTINCT varchar_col)`;\n- a projection or computed expression between the aggregate and the join;\n- group columns coming from the probe side or from two different joins.\nIn TPCH this matches essentially only q16.",
+    "fallback": "If any condition fails, TryRewrite returns before touching the plan (group_key_dictionary.cpp:161-163 `if (!join) return;`), so the plan and execution are exactly as before. When the rewrite does fire, it calls `SetAlwaysRequireRebind()` (:165), so later executions re-plan. Plans under PREPARE are skipped altogether (:32). The only behavioural difference at the edges is the OutOfRangeException for more than 2^32-1 distinct group tuples.",
+    "label": "heuristic",
+    "label_reason": "Interning wide group keys into dense ids on the smaller join side and decoding only the final groups is a principled late-materialisation technique, and the rewrite is semantically sound. It works for any schema, with no table, column or query names. It is gated, though, by unmeasured constants (width >= 24, at least one string, estimated probe/build >= 4) and by an unusually narrow shape: every aggregate must be DISTINCT over fixed-width arguments, the groups must be bare column refs from a single INNER-join build side, and only filters and joins may sit on the path. The DISTINCT-only restriction has no technical necessity, since plain aggregates would benefit the same way, and in TPCH the conditions select essentially only q16. It would plausibly be accepted upstream in a broadened form, so this is heuristic rather than special_case; it is not a broad general improvement as written.",
+    "citations": [
+      "src/optimizer/group_key_dictionary.cpp:20 `GROUP_KEY_DICTIONARY_MIN_WIDTH = 24`",
+      "src/optimizer/group_key_dictionary.cpp:22 `GROUP_KEY_DICTIONARY_MIN_RATIO = 4`",
+      "src/optimizer/group_key_dictionary.cpp:32 `if (op->type == LogicalOperatorType::LOGICAL_PREPARE)`",
+      "src/optimizer/group_key_dictionary.cpp:39 `LOGICAL_AGGREGATE_AND_GROUP_BY && op.get() != &root`",
+      "src/optimizer/group_key_dictionary.cpp:65 `group->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF || !GroupKeyDictionary::TypeIsSupported(...)`",
+      "src/optimizer/group_key_dictionary.cpp:72 `if (!has_string || width < GROUP_KEY_DICTIONARY_MIN_WIDTH)`",
+      "src/optimizer/group_key_dictionary.cpp:80 `if (!bound_aggr.IsDistinct() || bound_aggr.filter || bound_aggr.order_bys || bound_aggr.IsVolatile()`",
+      "src/optimizer/group_key_dictionary.cpp:129 `if (join.predicate || !join.duplicate_eliminated_columns.empty() || !join.HasEquality(range_count))`",
+      "src/optimizer/group_key_dictionary.cpp:135-138 `case JoinType::MARK: case JoinType::SEMI: case JoinType::ANTI: current = *join.children[0];`",
+      "src/optimizer/group_key_dictionary.cpp:143 `if (!ProducesAll(*join.children[1], group_bindings))`",
+      "src/optimizer/group_key_dictionary.cpp:150 `if (build_cardinality > probe_cardinality / GROUP_KEY_DICTIONARY_MIN_RATIO) return nullptr;`",
+      "src/optimizer/group_key_dictionary.cpp:165 `optimizer.binder.SetAlwaysRequireRebind();`",
+      "src/function/scalar/group_key_dictionary_functions.cpp:422-429 `TypeIsSupported`: VARCHAR without collation, DATE, or integral <= 8 bytes",
+      "src/function/scalar/group_key_dictionary_functions.cpp:23 `SHARD_BITS = 6`; :214 `CACHE_SIZE = idx_t(1) << 15`",
+      "src/function/scalar/group_key_dictionary_functions.cpp (FindOrInsert) `throw OutOfRangeException(\"Too many distinct group keys\")`",
+      "src/optimizer/optimizer.cpp:265 `group_key_dictionary.Optimize(plan);` inside the COMMON_SUBPLAN RunOptimizer block"
+    ]
+  },
+  "audit_cost_usd": 0.26103519999999997
+}

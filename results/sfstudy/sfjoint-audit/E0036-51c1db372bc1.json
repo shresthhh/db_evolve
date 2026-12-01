@@ -1,0 +1,79 @@
+{
+  "id": "E0036",
+  "sha": "51c1db372bc1a66f5065365ce019c688f201496c",
+  "subject": "E0036: Dictionary-level filter evaluation for legacy Dictionary-compressed string segments",
+  "files": [
+    "src/include/duckdb/storage/compression/dictionary/decompression.hpp",
+    "src/storage/compression/dictionary/decompression.cpp",
+    "src/storage/compression/dictionary_compression.cpp"
+  ],
+  "static": {
+    "added_lines": 93,
+    "removed_lines": 3,
+    "conditions": 5,
+    "numeric_constants": [
+      "4096"
+    ],
+    "string_literals": []
+  },
+  "accepted_gain": 1.0266492166550176,
+  "accepted_faster": {
+    "q03@sf1": 1.12,
+    "q04@sf1": 1.07,
+    "q04@sf3": 1.06,
+    "q05@sf1": 1.12,
+    "q05@sf3": 1.09,
+    "q06@sf3": 1.06,
+    "q07@sf3": 1.06,
+    "q07@sf30": 1.07,
+    "q08@sf30": 1.07,
+    "q09@sf3": 1.08,
+    "q10@sf10": 1.14,
+    "q10@sf100": 1.13,
+    "q10@sf30": 1.15,
+    "q14@sf30": 1.05,
+    "q17@sf10": 1.06,
+    "q18@sf30": 1.07,
+    "q19@sf10": 1.2,
+    "q19@sf3": 1.11,
+    "q19@sf30": 1.23,
+    "q21@sf30": 1.05,
+    "q22@sf10": 1.05
+  },
+  "audit": {
+    "mechanism": "Scans of VARCHAR segments stored with DuckDB's Dictionary compression (bit-packed codes plus a per-segment dictionary) now evaluate a pushed-down table filter once per distinct dictionary entry. Before, the scan emitted a dictionary vector and evaluated the filter on every row. The per-entry results are kept in a bool array for the segment scan. Each row is then selected by using its unpacked code as an index into that array, in a branchless loop that contains one predictable NULL-code check. This ports a technique the engine already has for its newer DICT_FSST format (DictFSSTFilter) to the older Dictionary format. It adds a dictionary-size cap, a cache keyed on the filter pointer, and the branchless selection loop. The optimizer and query plans are not changed.",
+    "trigger": "There is no query, table, column or literal test in the code. All of these storage and scan conditions must hold:\n\n1. **Dictionary column.** The column's uniform compression is Dictionary, which now registers `res.filter = DictionaryCompressionStorage::StringFilter`. A column whose segments use mixed compression has no column-level function (`compression.reset()`), so it does not qualify.\n\n2. **Outer gate (pre-existing).** `if (!has_filter || !validity_has_filter || !scan_entire_vector || verify_fetch_row)` takes the old path. `scan_entire_vector` means no updates on the column and the whole target vector in one segment.\n\n3. **Validity compression.** Dictionary stays REQUIRES_VALIDITY, so the validity column must itself have a filter callback. Among validity codecs only Constant provides one (`ConstantSelectValidity, ConstantFilterValidity`). In practice the column in that row group must be all non-NULL or all NULL. A row group that mixes NULL and non-NULL values never takes the path.\n\n4. **Vector and dictionary size.** `scan_state.AllowDictionaryScan(vector_count) && scan_state.dictionary_size > 0 && scan_state.dictionary_size <= DICTIONARY_FILTER_MAX_SIZE`, where AllowDictionaryScan is `scan_count == STANDARD_VECTOR_SIZE && dictionary`.\n\n5. **A table filter on the column.** Any filter type is accepted: comparison, AND/OR, IS [NOT] NULL, generic expression (e.g. LIKE), Bloom. A plain OptionalFilter is a no-op (`return scan_count;`), so the path runs but filters nothing.\n\nThe entry results are rebuilt when `!scan_state.filter_result || scan_state.filter_result_for.get() != &filter`.\n\n**Storage version:** the writer emits Dictionary only when the storage version is below 5. The default serialization version in this tree is still 1 (`DEFAULT_SERIALIZATION_VERSION_INFO = 1`). 'Legacy' in the title therefore understates reach: files created with default settings still use this format.",
+    "constants": "**DICTIONARY_FILTER_MAX_SIZE = 4096**\n- This is the only constant the change adds. Its comment says only that evaluating every entry \"only pays off for reasonably small dictionaries\"; no measurement or derivation is given. It equals 2x the default 2048-row vector, so up-front work per segment is bounded to roughly two vectors of predicate evaluation. That origin is my inference.\n- It is not a fit to TPC-H cardinalities: the author's measured columns l_returnflag (3 values) and l_shipinstruct (4) are far below it.\n- The limit counts index_buffer_count, which includes the reserved NULL slot 0, so it allows 4095 real strings per segment.\n- At 4097 the scan falls back to per-row evaluation. This is a hard cliff that depends only on dictionary size, not on rows per entry or on how many rows remain. DictFSSTFilter has no such literal in its body.\n- There is also no minimum-rows check. A scan touching one vector of a segment (LIMIT, or very sparse prior filters) still pays for up to 4095 entry evaluations.\n\n**STANDARD_VECTOR_SIZE**\n- This is an existing engine constant, used because dictionary vectors are produced only for full vectors. The last partial vector of a row group uses the fallback.\n\n**Storage version 5 and compression ratio 1.2**\n- Both are pre-existing and only decide whether a column is stored as Dictionary.",
+    "natural_class": "Any selective predicate on a low-cardinality string column without NULLs in a native table written at storage version below 5, as long as it is pushed down as a real (non-optional) table filter. Equality, range and LIKE-style predicates all qualify, and expensive predicates should gain most because they run per distinct value. Examples outside TPC-H, assuming Dictionary compression was chosen:\n\n`SELECT count(*) FROM http_logs WHERE method = 'POST' AND status_text >= 'Not';`\n\n`SELECT country, avg(price) FROM orders_eu WHERE payment_type = 'invoice' GROUP BY country;`\n\n`SELECT sum(bytes) FROM web_events WHERE user_agent_family LIKE '%Chrome%mobile%';`\n\n**Not covered**\n- Columns whose row group mixes NULLs and values, which is common in real data. TPC-H columns are all NOT NULL, so the benchmark never meets this limit.\n- Columns with pending updates, vectors spanning two segments, FSST or other encodings, and Parquet.\n- Files written at storage version 5 or later use DICT_FSST, which already had this optimisation.\n- String IN/OR lists that reach the scan only as optional filters; the author says this too.",
+    "fallback": "If the outer gate fails, ColumnData::Filter runs unchanged: scan, ToUnifiedFormat, then FilterSelection per row. If the gate passes but the vector or dictionary-size test fails, StringFilter does the same scan and FilterSelection inline, followed by the Constant validity filter, so the old algorithm is preserved. The select and fetch callbacks are unchanged. The refactor of ScanToDictionaryVector into GetSelVec keeps the same logic.\n\nBehaviour differences when the path is taken (from reading the code, not tested):\n- A filter that can throw may be evaluated on dictionary values belonging only to deleted or already-filtered rows; the old path evaluated only selected rows. DictFSSTFilter has the same property.\n- SelectivityOptionalFilter statistics, where such a filter reaches a string column, are updated per dictionary build instead of per row vector.\n- A filter's entry results are fixed for the rest of that segment scan, including any no-op result from an inactive optional filter.",
+    "label": "general",
+    "label_reason": "Evaluating a predicate on dictionary entries is a textbook columnar technique, and this engine already does it in DictFSSTFilter, from which the code is largely copied. The trigger is a storage-format property with no plan-shape, schema, literal or cardinality-estimate test. The one new constant (4096 entries) is an unjustified round cap, but it is far above the author's measured TPC-H dictionaries and only bounds up-front cost.\n\nTwo reservations keep this from being unqualified. First, the REQUIRES_VALIDITY choice means row groups mixing NULLs and values get nothing, which hides no cost on TPC-H but shrinks real-world reach. Second, it benefits only files below storage version 5; that is still the default here, but newer files use DICT_FSST. Neither is tuned to the benchmark's queries.\n\nThe speedups (q10 about -10%, q19 about -11%, q03 about -6%, full-run geomean -1.5%) are the author's figures and were not re-measured for this audit.",
+    "citations": [
+      "src/storage/compression/dictionary_compression.cpp:174: `static constexpr idx_t DICTIONARY_FILTER_MAX_SIZE = 4096;`",
+      "src/storage/compression/dictionary_compression.cpp:181: `if (scan_state.AllowDictionaryScan(vector_count) && scan_state.dictionary_size > 0 &&` (182: `scan_state.dictionary_size <= DICTIONARY_FILTER_MAX_SIZE) {`)",
+      "src/storage/compression/dictionary_compression.cpp:184: `if (!scan_state.filter_result || scan_state.filter_result_for.get() != &filter) {`",
+      "src/storage/compression/dictionary_compression.cpp:223: `approved_tuple_count += scan_state.filter_result[dict_offset];`",
+      "src/storage/compression/dictionary_compression.cpp:234: `StringScan(segment, state, vector_count, result);` (inline fallback)",
+      "src/storage/compression/dictionary_compression.cpp:253: `res.filter = DictionaryCompressionStorage::StringFilter;`",
+      "src/storage/compression/dictionary_compression.cpp:75: `if (storage_manager.GetStorageVersion() >= 5) {` / `// dict_fsst introduced - disable dictionary`",
+      "src/include/duckdb/storage/compression/dictionary/decompression.hpp:29: `return scan_count == STANDARD_VECTOR_SIZE && dictionary;`",
+      "src/storage/compression/dictionary/decompression.cpp:59: `dictionary_size = index_buffer_count;` (61: `FlatVector::SetNull(dictionary->data, 0, true);`)",
+      "src/storage/compression/dictionary/decompression.cpp:102: `result.Dictionary(dictionary, GetSelVec(start, scan_count));`",
+      "src/storage/table/standard_column_data.cpp:83: `bool filter_includes_validity = compression && compression->validity == CompressionValidity::NO_VALIDITY_REQUIRED;`",
+      "src/storage/table/standard_column_data.cpp:90: `if (!has_filter || !validity_has_filter || !scan_entire_vector || verify_fetch_row) {`",
+      "src/include/duckdb/function/compression_function.hpp:329: `CompressionValidity validity = CompressionValidity::REQUIRES_VALIDITY;`",
+      "src/storage/compression/numeric_constant.cpp:213: `ConstantSelectValidity, ConstantFilterValidity);` (the only validity codec found with a filter callback)",
+      "src/storage/table/column_data.cpp:120: `if (HasUpdates()) {` and 129: `if (remaining_in_segment < scan_count) {` both return SCAN_FLAT_VECTOR",
+      "src/storage/table/column_data.cpp:642: `compression.reset();` (mixed-compression columns)",
+      "src/storage/table/column_data.cpp:355: `ColumnSegment::FilterSelection(sel, result, vdata, filter, filter_state, scan_count, s_count);` (old path)",
+      "src/storage/compression/dict_fsst.cpp:180: `static void DictFSSTFilter(...)` (existing precedent; 228: branchy `if (!scan_state.filter_result[dict_offset]) {`)",
+      "src/storage/compression/dict_fsst.cpp:293: `res.validity = CompressionValidity::NO_VALIDITY_REQUIRED;` (the existing version does not need Constant validity)",
+      "src/planner/filter/optional_filter.cpp:26: `return scan_count;` (plain optional filters are no-ops in the scan)",
+      "src/planner/filter/selectivity_optional_filter.cpp:103: `state.stats.Update(accepted_count, approved_before);`",
+      "src/storage/storage_info.cpp:110: `const uint64_t DEFAULT_SERIALIZATION_VERSION_INFO = 1;`",
+      "src/include/duckdb/main/config.hpp:126: `SerializationCompatibility serialization_compatibility = SerializationCompatibility::Default();`",
+      "src/include/duckdb/storage/compression/dictionary/common.hpp:20: `static constexpr float MINIMUM_COMPRESSION_RATIO = 1.2F;`"
+    ]
+  },
+  "audit_cost_usd": 0.7271308
+}

@@ -1,0 +1,61 @@
+{
+  "id": "E0031",
+  "sha": "71dc30e1ba8d815afb0823843c90637fc7257bf2",
+  "subject": "E0031: E0030 retry: substring constant-offset fast path (q16@sf3 rejection was noise)",
+  "files": [
+    "src/function/scalar/string/substring.cpp"
+  ],
+  "static": {
+    "added_lines": 62,
+    "removed_lines": 0,
+    "conditions": 9,
+    "numeric_constants": [],
+    "string_literals": [
+      "\"duckdb/common/vector_operations/unary_executor.hpp\""
+    ]
+  },
+  "accepted_gain": 1.0166434003527625,
+  "accepted_faster": {
+    "q07@sf3": 1.05,
+    "q08@sf1": 1.1,
+    "q09@sf1": 1.07,
+    "q15@sf3": 1.07,
+    "q22@sf1": 1.32,
+    "q22@sf10": 1.09,
+    "q22@sf100": 1.07
+  },
+  "audit": {
+    "mechanism": "When substring()/substring_grapheme() is called with a constant positive start (and constant positive length, if given), the engine now binds those once per vector and evaluates a unary kernel over the string column, instead of running a three- or two-argument executor that re-reads and re-validates offset/length for every row. Each row is sliced directly by byte position. If column statistics have not already proved the column ASCII, the kernel first checks the needed prefix for non-ASCII bytes and sends only offending rows to the old Unicode/grapheme code. Results of at most 12 bytes are built directly as inlined strings rather than through allocate-empty, memcpy, finalize; longer results still copy through the existing slice routine, so there is no zero-copy. This specializes a constant-argument scalar function; it does not change plans or string representation.",
+    "trigger": "All conditions are vector- or row-level tests in substring.cpp. There is no test on table, column, plan shape, cardinality or literal value beyond sign/range.\n1. The input string vector is not constant: `if (input_vector.GetVectorType() == VectorType::CONSTANT_VECTOR) { return false; }` (286).\n2. The offset, and the length when there are three arguments, is a non-null constant vector: `vector.GetVectorType() != VectorType::CONSTANT_VECTOR || ConstantVector::IsNull(vector)` returns false (274); `args.ColumnCount() == 3 && !GetPositiveConstant(args.data[2], length)` (294). A run-time constant vector qualifies as well as a literal.\n3. `value > 0 && value <= SUPPORTED_UPPER_BOUND` (278).\n4. Per row, in the Unicode/grapheme callbacks only (`check_ascii`): no byte in the first min(size, end + 1) has the high bit set (303-308). If one does, that row alone uses `OP::Substring`.\nThe ASCII callback (installed when `!StringStats::CanContainUnicode(child_stats[0])`, 372-373) uses the fast path with check_ascii=false (348).\nTPC-H q22's `substring(c_phone FROM 1 FOR 2)` satisfies this; it is the only TPC-H query template in the repository that calls substring. The code does not test for the 1/2 values.",
+    "constants": "No value is tuned to TPC-H sizes.\n- `value > 0`: semantic boundary. Positive offset/length makes start=offset-1 and end=start+length with no negative-direction logic. Zero or negative values take the old path.\n- `SUPPORTED_UPPER_BOUND` = uint32 max: pre-existing DuckDB limit (line 16). Larger constants take the old path, which throws OutOfRange as before. The author wrote (0, 2^32]; the code's limit is 2^32-1.\n- Default length uint32 max for two-argument calls: same value the old path passes (line 340).\n- `string_t::INLINE_LENGTH` (12 bytes): DuckDB's existing inlined string layout. Above 12 bytes the result goes to SubstringSlice (allocation + copy), still inside the fast path, so savings per byte should be smaller there.\n- `ascii_extra` = 1 for Unicode and grapheme, 0 for ASCII: the one-byte lookahead is the old grapheme rule for combining diacritics (line 208). Plain codepoint substring does not need it, so a row whose only non-ASCII byte is immediately after the slice goes to slow code unnecessarily, with a correct result.\n- `& 0x80`: the UTF-8 non-ASCII bit.",
+    "natural_class": "Any projection, filter, join or grouping expression that takes a fixed-position prefix/infix of a string column. Examples not from TPC-H:\nSELECT substring(log_line, 1, 10) AS day, count(*) FROM web_logs GROUP BY 1;\nSELECT * FROM customers WHERE substring(zip_code, 1, 3) = '941';\nSELECT substring(url, 9) FROM page_views;  -- two-argument form\nThe last can produce results over 12 bytes and gains mainly the executor/argument overhead. Not covered: column offsets such as substring(s, strpos(s, '-')), negative offsets such as substring(s, -4), zero or negative lengths, string subscripts s[i] handled by list_extract (which calls SubstringUnicode directly), and other functions such as left()/right() unless they are rewritten to substring (not verified). Data with many non-ASCII prefixes may be slightly slower: those rows pay the prefix check and then the full old routine (grapheme repeats its own ASCII check).",
+    "fallback": "If a vector-level condition fails, TrySubstringConstantPositive returns false before writing the result, and the previous Ternary/BinaryExecutor code runs unchanged (329-342, 351-364). If only a row fails the ASCII check, that row calls the previous OP::Substring from inside the new loop (307) and the rest of the vector stays on the fast path. NULL handling moves to UnaryExecutor. Dictionary inputs are still evaluated per row in this kernel, because UnaryExecutor::Execute is called with the default CAN_THROW_RUNTIME_ERROR. The fast path omits the per-row AssertInSupportedRange: offset/length bounds are checked once, and input size cannot exceed the uint32 string length.",
+    "label": "general",
+    "label_reason": "This is standard constant-argument specialization plus an ASCII check, with boundaries set by function semantics and existing DuckDB limits, not by TPC-H sizes. It covers both arities, the Unicode, grapheme and ASCII callbacks, all positive offsets/lengths and long results; nothing keys on two-character slices or phone numbers. Reservations: the measured workload exercises it only through q22, and q22's 2-byte result is the best case for the inlining branch. The reported sf10 gain is modest and variable (-4.4% full run, -9.9% focused rerun, by the author's account; I did not run it), and non-ASCII-heavy data, for which no timing is reported, may incur a small extra scan. The trigger covers a broad, everyday SQL pattern, so evidence from one query does not make it a special case.",
+    "citations": [
+      "src/function/scalar/string/substring.cpp:16 `SUPPORTED_UPPER_BOUND = NumericLimits<uint32_t>::Maximum()`",
+      "src/function/scalar/string/substring.cpp:274 `vector.GetVectorType() != VectorType::CONSTANT_VECTOR || ConstantVector::IsNull(vector)`",
+      "src/function/scalar/string/substring.cpp:278 `return value > 0 && value <= SUPPORTED_UPPER_BOUND;`",
+      "src/function/scalar/string/substring.cpp:286 `if (input_vector.GetVectorType() == VectorType::CONSTANT_VECTOR) {` (then returns false)",
+      "src/function/scalar/string/substring.cpp:294 `if (args.ColumnCount() == 3 && !GetPositiveConstant(args.data[2], length))`",
+      "src/function/scalar/string/substring.cpp:299 `UnaryExecutor::Execute<string_t, string_t>(input_vector, result, args.size(), ...`",
+      "src/function/scalar/string/substring.cpp:304 `idx_t ascii_end = MinValue<idx_t>(input_size, end + ascii_extra);`",
+      "src/function/scalar/string/substring.cpp:306-307 `if (input_data[i] & 0x80) { return OP::Substring(result, input, offset, length);`",
+      "src/function/scalar/string/substring.cpp:313 `if (slice_length <= string_t::INLINE_LENGTH) {`",
+      "src/function/scalar/string/substring.cpp:316 `return SubstringSlice(result, input_data, ...` (long results still copied)",
+      "src/function/scalar/string/substring.cpp:326 `TrySubstringConstantPositive<OP>(args, result, true, 1)`",
+      "src/function/scalar/string/substring.cpp:332 `TernaryExecutor::Execute<string_t, int64_t, int64_t, string_t>(` (old path retained)",
+      "src/function/scalar/string/substring.cpp:340 `OP::Substring(result, input_string, offset, NumericLimits<uint32_t>::Maximum())` (old two-argument length)",
+      "src/function/scalar/string/substring.cpp:348 `TrySubstringConstantPositive<SubstringASCIIOp>(args, result, false, 0)`",
+      "src/function/scalar/string/substring.cpp:372-373 `if (!StringStats::CanContainUnicode(child_stats[0])) { expr.function.SetFunctionCallback(SubstringFunctionASCII);`",
+      "src/function/scalar/string/substring.cpp:99-102 and 89 `AssertInSupportedRange(input_size, offset, length);` (per-row check avoided on fast path)",
+      "src/function/scalar/string/substring.cpp:208 `note that we scan one further to check for a potential combining diacritics`",
+      "src/include/duckdb/common/vector_operations/ternary_executor.hpp:92-95 `UnifiedVectorFormat adata, bdata, cdata; ... c.ToUnifiedFormat(count, cdata);` (old three-argument path)",
+      "src/include/duckdb/common/vector_operations/unary_executor.hpp:175 `if (errors == FunctionErrors::CANNOT_ERROR) {` and :222 `errors = FunctionErrors::CAN_THROW_RUNTIME_ERROR` (dictionary-only evaluation not enabled by this call)",
+      "src/include/duckdb/common/types/string_type.hpp:29 `INLINE_BYTES = 12 * sizeof(char)`",
+      "src/function/scalar/list/list_extract.cpp:110 `SubstringUnicode(result, input_string, subscript, 1)` (string subscript not routed through fast path)",
+      "extension/tpch/dbgen/queries/q22.sql:7 `substring(c_phone FROM 1 FOR 2) AS cntrycode`"
+    ]
+  },
+  "audit_cost_usd": 0.3597922
+}

@@ -1,0 +1,83 @@
+{
+  "id": "E0047",
+  "sha": "70553360e8a3c9340c3507e22271e1ed044266fa",
+  "subject": "E0047: E0046 retry: simple EXISTS (SEMI) delim-join removal with RIGHT_SEMI join-filter pushdown (q09 has no SEMI, delim or RIGHT join)",
+  "files": [
+    "src/execution/operator/join/physical_hash_join.cpp",
+    "src/include/duckdb/optimizer/deliminator.hpp",
+    "src/optimizer/compressed_materialization/compress_comparison_join.cpp",
+    "src/optimizer/deliminator.cpp",
+    "src/optimizer/join_filter_pushdown_optimizer.cpp",
+    "src/optimizer/optimizer.cpp"
+  ],
+  "static": {
+    "added_lines": 79,
+    "removed_lines": 14,
+    "conditions": 16,
+    "numeric_constants": [
+      "1.0",
+      "8.0"
+    ],
+    "string_literals": []
+  },
+  "accepted_gain": 1.0105859382368918,
+  "accepted_faster": {
+    "q04@sf1": 1.22,
+    "q04@sf30": 1.28,
+    "q09@sf1": 1.1,
+    "q10@sf1": 1.09,
+    "q12@sf1": 1.06,
+    "q15@sf1": 1.09,
+    "q15@sf30": 1.09,
+    "q22@sf1": 1.06,
+    "q22@sf10": 1.07
+  },
+  "audit": {
+    "mechanism": "Four linked changes affect semi-joins.\n\n(1) Decorrelation: for a correlated, equality-only EXISTS over a single scan, the engine drops the duplicate-eliminated (delim) join. Previously a selection anywhere in the delim join's plan made it keep that join. It now plans one ordinary SEMI join with plain `=` conditions. The preceding change did this for NOT EXISTS (ANTI); this one extends it to SEMI, behind a relative-size guard.\n\n(2) Runtime filters: when a SEMI join has been flipped to RIGHT_SEMI (build on the preserved outer side, probe with the inner scan), min/max, IN-list and Bloom filters from the build keys are pushed into the probe scan. This also covers ordinary `IN (subquery)` and explicit `SEMI JOIN`, not only rewritten EXISTS. To make it possible on large builds, compressed materialization no longer compresses the equality key of those joins. The Bloom filter alone needs estimated probe rows > 8x the actual build rows.\n\n(3) Source scheduling: MaxThreads for the post-probe hash-table scan of RIGHT_SEMI/RIGHT_ANTI joins is computed per 16 vectors of build rows, not per 120, so smaller builds are output by more threads.\n\n(4) There is no cost-based decision in the rewrite. It compares unfiltered table sizes and relies on the later build/probe-side optimizer to choose the flip.",
+    "trigger": "A. SEMI delim removal. All of these must hold:\n- A selection exists somewhere in the delim join: `has_selection && IsSimpleDelimExistsSubquery(context, candidate)`. Without one, the pre-existing removal path applies.\n- Join type SEMI or ANTI and not flipped: `delim_join.join_type != JoinType::SEMI && ... != JoinType::ANTI) || delim_join.delim_flipped` returns false.\n- Exactly one DelimGet and one join with it: `candidate.delim_get_count != 1 || candidate.joins.size() != 1`.\n- Every delim condition is `=` or IS NOT DISTINCT FROM, with a plain column reference on the right.\n- Only projections and filters lie between the delim join and the DelimGet join, with no expression that is `IsVolatile() || CanThrow()`.\n- That inner join is INNER, with no predicate and no projection map. Its conditions are all COMPARE_EQUAL on distinct DelimGet columns and cover every delim column.\n- The other side passes `IsScanFilterProjection(inner)`, i.e. GET/FILTER/PROJECTION only.\n- SEMI only: every leaf of the outer plan and the inner plan is a LOGICAL_GET with a known cardinality, and `inner_size / 2 >= outer_size`. Both sizes are the unfiltered cardinality of the largest scan. The outer side may contain several joined tables.\n\nB. Filter pushdown. `case JoinType::RIGHT_SEMI:` now shares the RIGHT_ANTI branch: `if (!IsPlainScan(*join.children[0])) return;`. The probe must be a GET under FILTER/PROJECTION only, the GET must support filter pushdown, and the key must be a column reference or integral cast.\nThe Bloom filter also needs: no perfect hash table, an equality key, all conditions equalities if there is more than one, no cast, a build side that contains a filter (or is a DelimGet), and `build_to_probe_ratio > min_probe_ratio` with 8.0 for RIGHT_SEMI. Min/max and IN filters are not subject to the 8x test.\n\nC. Key kept uncompressed. `join.join_type == JoinType::RIGHT_SEMI && IsPlainScan(left_child)` and `COMPARE_EQUAL`. Matters only when compression would run at all (release builds: estimated build >= 1,048,576 rows; with fewer than 20 build columns, also join/build cardinality ratio <= 8).\n\nD. MaxThreads. `op.join_type == JoinType::RIGHT_SEMI || ... RIGHT_ANTI` in the non-spilled branch (`else if (PropagatesBuildSide(...))`).",
+    "constants": "- Inner/outer >= 2 (`inner_size / 2 >= outer_size`): a safety margin chosen by the author. The comment says it ensures the SEMI builds on the outer side 'also ... if the outer side is overestimated'. It is neither hardware-derived nor a standard value. The benchmark's likely target, TPC-H Q4 (orders vs lineitem), has a ratio of about 4, so it passes comfortably. Just outside (inner smaller than 2x outer) the old delim join is kept. The test uses unfiltered base sizes, so a tiny filtered outer over a same-size table is still rejected, and a highly filtered inner over a big table is still accepted.\n\n- RIGHT_SEMI Bloom filter ratio 8.0 (was no pushdown at all; other join types keep 1.0): empirical. The author measured a +25% regression on an IN subquery with a 10.4M-row build and put break-even 'around ratio 5' on this machine and data. At or below 8, no Bloom filter is built, but min/max/IN filters still are. The numerator is the optimizer's probe estimate, and the denominator is the actual build count, so estimation errors move the cut-off. RIGHT_ANTI keeps 1.0; the author notes it 'may have the same hole ... Not tested'.\n\n- PARALLEL_BUILD_SCAN_CHUNK_COUNT = 16 (vs 120 before): threads = count / (2048 * 16), i.e. one per 32,768 build rows rather than 245,760. It is a tuned granularity with no derivation in the code. Parallelism was allowed only above 1 thread, so the parallel threshold falls from 491,520 to 65,536 rows (floor division, `max_threads <= 1` runs sequentially). Below that it stays single-threaded.\n\n- 1,048,576 / 20 / 8 in compressed materialization, and BF_THRESHOLD 0.25 / BF_CHECK_N 75 for runtime Bloom disabling, are pre-existing values that gate the new path but were not changed here.\n\n- The 'plain scan' probe restriction is a shape gate: a probe that includes a join, aggregate or other operator gets no RIGHT_SEMI filter at all.",
+    "natural_class": "Any correlated EXISTS or uncorrelated IN/SEMI query that returns a filtered smaller table's rows and checks them against a larger fact table. This is a common shape (parent with child event).\n\nExample 1 (exercises A, B, D; the 2x guard holds if events is at least twice the size of users and both have known cardinality):\nSELECT country, count(*) FROM users u WHERE u.signup_date >= DATE '2025-01-01' AND EXISTS (SELECT 1 FROM events e WHERE e.user_id = u.id AND e.kind = 'purchase') GROUP BY country;\n\nExample 2 (exercises B, C, D without any delim join):\nSELECT c.id, c.name FROM customers c WHERE c.region = 'EU' AND c.id IN (SELECT customer_id FROM web_clicks WHERE ts > TIMESTAMP '2025-06-01');\nHere the author's 8x rule means a Bloom filter appears only if estimated clicks after filtering exceed 8x the filtered customers in the build. Otherwise min/max only.\n\nNot covered: EXISTS with an inequality correlation (e.g. `e.user_id = u.id AND e.other <> u.other`), EXISTS whose inner side joins or aggregates several tables, EXISTS with an inner table less than 2x the outer, and RIGHT_SEMI joins whose probe side contains a join or aggregate. TPC-H's self-join EXISTS with an inequality (Q21) therefore does not match A.",
+    "fallback": "If A fails on a SEMI (wrong shape, unknown size, or ratio < 2), `has_selection && !simple_exists` keeps the deepest DelimGet join exactly as before, so the delim join survives. ANTI behaviour is unchanged apart from sharing the renamed function.\n\nIf B's plain-scan test fails, GenerateJoinFilters returns and RIGHT_SEMI gets no pushed filter, as before.\n\nIf the 8x test fails, no Bloom filter is built, though min/max and IN filters are still generated and pushed. That is new work relative to the parent, which had none for RIGHT_SEMI. The min/max filters are wrapped in SelectivityOptionalFilter, which can be disabled at runtime, but the aggregate cost on the build remains.\n\nC is not coupled to whether a filter is actually generated. A matching RIGHT_SEMI keeps its key uncompressed even if the Bloom filter is later declined. Thus it can slightly enlarge the hash table with no benefit.\n\nD changes only the thread count for RIGHT_SEMI/RIGHT_ANTI. All other joins use the old expression, and a spilled probe (`probe_spill`) uses the old path.\n\nNo tests were added in the diff (6 source files changed). Spilling was not tested, per the author.",
+    "label": "heuristic",
+    "label_reason": "Each piece is a recognised technique: decorrelating a simple EXISTS without a delim join, pushing join filters through RIGHT_SEMI (sound, because only build rows are emitted), and finer-grained parallel hash-table output. They work on operator and join properties, with no TPC-H table, column, literal or query test, and they fire on ordinary IN and SEMI JOIN queries outside the benchmark. That rules out special_case.\n\nIt is not fully 'general', because the gain depends on hand-set gates:\n- an unfiltered 2x table-size ratio,\n- an 8x Bloom ratio chosen from one machine's break-even near 5,\n- 16 vectors per thread,\n- a probe restricted to a single plain scan.\nThe 2x test ignores selectivity and rests on a hope that the flip happens later. The rewrite also has no cost comparison against the delim plan. The 8.0 was added after the author found a regression, which is evidence of tuning. It covers RIGHT_SEMI only, leaving RIGHT_ANTI at 1.0 with the same possible hole.\n\nThe measured effect is concentrated: the author reports q04-shape, q21 and q22 gains, a bench geomean of -0.4%, and that the q21/q22 gains were not attributed to a particular part. I ran nothing; these figures are the author's.",
+    "citations": [
+      "src/optimizer/deliminator.cpp:102 `if ((delim_join.join_type != JoinType::SEMI && delim_join.join_type != JoinType::ANTI) || delim_join.delim_flipped)`",
+      "src/optimizer/deliminator.cpp:106 `if (candidate.delim_get_count != 1 || candidate.joins.size() != 1)`",
+      "src/optimizer/deliminator.cpp:111 `if (!IsEqualityJoinCondition(cond) || cond.right->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF)`",
+      "src/optimizer/deliminator.cpp:127 `if (expr->IsVolatile() || expr->CanThrow())`",
+      "src/optimizer/deliminator.cpp:138 `join.join_type != JoinType::INNER || join.predicate || join.HasProjectionMap()`",
+      "src/optimizer/deliminator.cpp:161 `if (cond.comparison != ExpressionType::COMPARE_EQUAL ||`",
+      "src/optimizer/deliminator.cpp:174 `if (!IsScanFilterProjection(inner))`",
+      "src/optimizer/deliminator.cpp:75 `static bool TryGetLargestScan(ClientContext &context, LogicalOperator &op, idx_t &result)`",
+      "src/optimizer/deliminator.cpp:82 `if (!stats || !stats->has_estimated_cardinality)`",
+      "src/optimizer/deliminator.cpp:186 `return inner_size / 2 >= outer_size;`",
+      "src/optimizer/deliminator.cpp:211 `const bool has_selection = !candidate.joins.empty() && HasSelection(delim_join);`",
+      "src/optimizer/deliminator.cpp:213 `if (has_selection && !simple_exists) {` (fallback: keeps the DelimGet join)",
+      "src/optimizer/deliminator.cpp:234 `cond.comparison = ExpressionType::COMPARE_EQUAL;`",
+      "src/optimizer/optimizer.cpp:182 `Deliminator deliminator(context);`",
+      "src/optimizer/build_probe_side_optimizer.cpp:236 `TryFlipJoinChildren(join);` (later pass that decides SEMI -> RIGHT_SEMI by cost)",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:221 `case JoinType::RIGHT_SEMI:` (falls into the RIGHT_ANTI case)",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:225 `if (!IsPlainScan(*join.children[0])) { return; }`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:121 `if (!get.function.filter_pushdown)`",
+      "src/optimizer/join_filter_pushdown_optimizer.cpp:328 `pushdown_info->build_side_has_filter = IsFiltering(join.children[1]);`",
+      "src/execution/operator/join/physical_hash_join.cpp:797 `const double min_probe_ratio = op.join_type == JoinType::RIGHT_SEMI ? 8.0 : 1.0;`",
+      "src/execution/operator/join/physical_hash_join.cpp:798 `const bool probe_larger_then_build = build_to_probe_ratio > min_probe_ratio;`",
+      "src/execution/operator/join/physical_hash_join.cpp:801 `return can_use_bf && build_side_has_filter && probe_larger_then_build;`",
+      "src/execution/operator/join/physical_hash_join.cpp:777 `if (is_perfect_hashtable) { return false; }`",
+      "src/execution/operator/join/physical_hash_join.cpp:923 `if (!has_cast && ht && bf_key_available &&` (Bloom filter push)",
+      "src/execution/operator/join/physical_hash_join.cpp:872 `if (ht && CanUseInFilter(context, ht, cmp))` (IN filter not subject to 8x)",
+      "src/execution/operator/join/physical_hash_join.cpp:892 `auto optional_greater_equals = make_uniq<SelectivityOptionalFilter>(` (min/max not subject to 8x)",
+      "src/execution/operator/join/physical_hash_join.cpp:1195 `if (op.join_type == JoinType::RIGHT_SEMI || op.join_type == JoinType::RIGHT_ANTI)`",
+      "src/execution/operator/join/physical_hash_join.cpp:1191 `if (gstate.probe_spill)` (spilled branch keeps the old formula)",
+      "src/execution/operator/join/physical_hash_join.cpp:1208 `static constexpr const idx_t PARALLEL_BUILD_SCAN_CHUNK_COUNT = 16;`",
+      "src/execution/operator/join/physical_hash_join.cpp:1295 `parallel_scan_chunk_count(context.config.verify_parallelism ? 1 : 120)`",
+      "src/parallel/pipeline.cpp:181 `if (max_threads <= 1)`",
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:72 `const bool keep_key = (join.join_type == JoinType::RIGHT_ANTI ||` ... :73 `(join.join_type == JoinType::RIGHT_SEMI && IsPlainScan(left_child))) &&`",
+      "src/optimizer/compressed_materialization/compress_comparison_join.cpp:74 `condition.comparison == ExpressionType::COMPARE_EQUAL;`",
+      "src/include/duckdb/optimizer/compressed_materialization.hpp:80 `JOIN_BUILD_CARDINALITY_THRESHOLD = 1048576`",
+      "src/include/duckdb/optimizer/compressed_materialization.hpp:82 `JOIN_BUILD_COLUMN_COUNT_THRESHOLD = 20`",
+      "src/include/duckdb/planner/filter/selectivity_optional_filter.hpp:52 `BF_THRESHOLD = 0.25f` (existing runtime disable)"
+    ]
+  },
+  "audit_cost_usd": 0.5352496
+}

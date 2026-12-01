@@ -1,0 +1,59 @@
+{
+  "id": "E0005",
+  "sha": "1f2fadc3b4b19ac0759f38ac46333c615592a828",
+  "subject": "E0005: Avg sharing via exact avg-finalize scalar",
+  "files": [
+    "src/optimizer/sum_rewriter.cpp"
+  ],
+  "static": {
+    "added_lines": 204,
+    "removed_lines": 0,
+    "conditions": 26,
+    "numeric_constants": [],
+    "string_literals": [
+      "\"__internal_avg_finalize\"",
+      "\"avg\"",
+      "\"duckdb/common/types/hugeint.hpp\"",
+      "\"duckdb/common/vector_operations/binary_executor.hpp\"",
+      "\"duckdb/function/aggregate/distributive_functions.hpp\"",
+      "\"duckdb/function/scalar_function.hpp\"",
+      "\"sum\""
+    ]
+  },
+  "accepted_gain": 1.0028371760069654,
+  "accepted_faster": {
+    "q01@sf100": 1.12
+  },
+  "audit": {
+    "mechanism": "When one aggregation computes both sum(x) and avg(x) over the same exact-numeric expression, the optimizer now replaces avg(x) with count(x). A projection above the aggregate computes the average as sum/count. The aggregate therefore no longer keeps a second wide (hugeint) running sum of the same input. If statistics show x cannot be NULL, the added count(x) becomes count_star, and the existing common-aggregate pass can merge it with another count(*). The final division uses a purpose-built internal scalar (`__internal_avg_finalize`) that copies avg's existing finalize arithmetic so results should stay bit-identical.",
+    "trigger": "The rewrite runs at logical-optimization time inside the existing SUM_REWRITER pass, on every LOGICAL_AGGREGATE_AND_GROUP_BY (src/optimizer/sum_rewriter.cpp:251-257). It is skipped if RewriteSums already turned the node into a projection; RewriteSums only acts on ungrouped aggregates (line 300).\n\nAggregate-level condition:\n- It bails out on `aggr.grouping_sets.size() > 1 || !aggr.grouping_functions.empty()` (line 144). ROLLUP, CUBE and multiple GROUPING SETS are excluded. Grouped and ungrouped aggregates are both allowed.\n\nConditions on the avg:\n- It is rejected if `avg.function.name != \"avg\" || !IsPlainAggregate(avg) || avg.return_type.id() != LogicalTypeId::DOUBLE || avg.children[0]->IsVolatile()` (lines 162-163).\n- IsPlainAggregate is `!aggr.IsDistinct() && !aggr.filter && !aggr.order_bys && aggr.children.size() == 1` (line 105).\n- The input type must be DECIMAL, SMALLINT, INTEGER, BIGINT or HUGEINT, with physical type INT16, INT32, INT64 or INT128 (lines 112-136).\n\nConditions on a sum in the same aggregate:\n- It is rejected if `sum.function.name != \"sum\" || !IsPlainAggregate(sum) || sum.return_type.InternalType() != PhysicalType::INT128 || sum.children[0]->return_type != avg.children[0]->return_type || !sum.children[0]->Equals(*avg.children[0])` (lines 179-182).\n\nThere is no test on cardinality, statistics, schema, table, column, join shape or query text. One matching avg/sum pair is enough, and every matching pair in the aggregate is rewritten.",
+    "constants": "There are no tuned numeric thresholds. Constants and type gates in the code:\n\n- `grouping_sets.size() > 1` is a structural limit, not a tuned value. Just outside it (ROLLUP/CUBE), the old avg is used.\n- The type list (DECIMAL/SMALLINT/INTEGER/BIGINT/HUGEINT) and the INT128 sum result follow from exactness: avg and sum then hold the same integer. This matches the avg overloads at avg.cpp:242-259. DOUBLE, TIMESTAMP, TIME and INTERVAL averages, as well as favg/fsum, keep the old path. TINYINT is not listed by name, but avg has no TINYINT overload, so it should qualify only if the binder inserts the same SMALLINT cast on both children (not tested).\n- The decimal scale, `POWERS_OF_TEN[DecimalType::GetScale(type)]`, is the same expression as in avg.cpp:277.\n- The double (INT16) versus long double (INT32/64/128) choice copies avg.cpp:102-150. It is duplicated rather than shared, so a later edit to avg.cpp could make the two diverge silently.\n\nThere is no cost gate. For a nullable x with no other matching count, the saving is only one wide add and 16 bytes of state (8 bytes for the 16-bit case), in exchange for a separate count aggregate and a projection. The author measured only q01, where the benefit is largest because count_star deduplication can also apply. Nullable inputs and cases with many groups were not timed.",
+    "natural_class": "This covers reporting queries that show total and average of the same exact-numeric measure. Examples (not executed here; derived from the conditions):\n\n1. `SELECT region, sum(amount), avg(amount), count(*) FROM orders GROUP BY region;` with amount DECIMAL(12,2).\n2. `SELECT device_id, sum(bytes) AS total, avg(bytes) AS mean FROM traffic GROUP BY device_id HAVING avg(bytes) > 1000;` with bytes BIGINT. The HAVING reference to the avg is remapped through the projection.\n\nA non-TPC-H benchmark case in this tree is TPC-DS q13, which computes `avg(ss_ext_wholesale_cost)` and `sum(ss_ext_wholesale_cost)` in one select list (extension/tpcds/dsdgen/queries/13.sql:4-5).\n\nThe class is natural but not universal. Queries that do not qualify:\n- avg and sum over different columns.\n- avg alone, or avg with count but no sum.\n- sum and avg of DOUBLE.\n- Any use of DISTINCT, FILTER or ROLLUP on the pair.\n- Most TPC-DS queries with avg; by a grep of simple `avg(col)`/`sum(col)` calls, q13 is the clear match.\n\nWithin TPC-H only q01 matches: l_quantity and l_extendedprice have both sum and avg, while avg(l_discount) has no matching sum and is untouched. q17 and q22 use avg and sum in different aggregates.",
+    "fallback": "If no pair matches, RewriteAverages returns false before changing anything (lines 194-196), so the plan and the normal avg aggregate are unchanged. A non-matching avg inside an otherwise rewritten aggregate stays as it is and is passed through the projection (lines 222-226). Disabling the `sum_rewriter` optimizer also disables the rewrite.\n\nCaveats on the taken path:\n- The scalar is constructed directly and not registered in the catalog (lines 234-238). Deserialization looks functions up by name (function_serialization.hpp:52, \"cant find catalog entry for function\"), and no serialize callback is set, so a rewritten optimized plan cannot be round-tripped. I did not test this.\n- The added projection sits above the aggregate before DELIMINATOR and LateDimensionJoin run. Neither pattern accepted a mixed sum+avg aggregate before: the window rewrite accepts only avg/min/max (deliminator.cpp:118-131) and late dimension join only sum/min/max (late_dimension_join.cpp:296-303). So I see no lost optimization there. The projection could still hide an aggregate from other pattern matchers; I did not check them all.",
+    "label": "general",
+    "label_reason": "Computing avg as sum/count when the sum is already present is a standard aggregate-sharing rewrite. The trigger is purely semantic: same expression, exact type, no DISTINCT/FILTER/ORDER BY, at most one grouping set. It has no tuned thresholds, no size gates and no benchmark-specific shape, and the type limits are justified by exactness.\n\nReservations:\n- Within TPC-H it affects only q01, and the only timing is the author's A/B on q01 (about 13-17% on sf10). The author did not run the full bench, and I ran nothing.\n- It is scoped to the sum+avg pair, not general state sharing. avg with no sum is ignored, even though shared counts could be derived.\n- The diff touches only sum_rewriter.cpp: no regression test is added, the finalize arithmetic is duplicated from avg.cpp, and the internal function is outside the catalog. These are upstream-quality issues, not signs of overfitting.\n\nA maintainer might reasonably ask for a catalog-registered function and a shared finalize routine.",
+    "citations": [
+      "src/optimizer/sum_rewriter.cpp:251-257 `if (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) { RewriteSums(op); ... RewriteAverages(optimizer, op, aggregate_map);`",
+      "src/optimizer/sum_rewriter.cpp:144 `if (aggr.grouping_sets.size() > 1 || !aggr.grouping_functions.empty()) {`",
+      "src/optimizer/sum_rewriter.cpp:162-163 `avg.function.name != \"avg\" || !IsPlainAggregate(avg) || avg.return_type.id() != LogicalTypeId::DOUBLE || avg.children[0]->IsVolatile()`",
+      "src/optimizer/sum_rewriter.cpp:105 `return !aggr.IsDistinct() && !aggr.filter && !aggr.order_bys && aggr.children.size() == 1;`",
+      "src/optimizer/sum_rewriter.cpp:112-124 `case LogicalTypeId::DECIMAL: ... case LogicalTypeId::HUGEINT: break; default: return false;`",
+      "src/optimizer/sum_rewriter.cpp:179-182 `sum.function.name != \"sum\" ... sum.return_type.InternalType() != PhysicalType::INT128 ... !sum.children[0]->Equals(*avg.children[0])`",
+      "src/optimizer/sum_rewriter.cpp:202 `auto count_fun = CountFun::GetFunctions().GetFunctionByOffset(0);`",
+      "src/optimizer/sum_rewriter.cpp:194-196 `if (rewrites.empty()) { return false; }`",
+      "src/optimizer/sum_rewriter.cpp:222-226 `if (entry == rewrite_map.end()) { projection_expressions.push_back(... continue;`",
+      "src/optimizer/sum_rewriter.cpp:234-235 `ScalarFunction finalize_fun(\"__internal_avg_finalize\", {sum_type, count_type}, LogicalType::DOUBLE, AvgFinalizeFunction);`",
+      "src/optimizer/sum_rewriter.cpp:300 `if (!aggr.groups.empty()) { return; }` (RewriteSums)",
+      "src/optimizer/sum_rewriter.cpp:89-100 kernel: `double(Hugeint::Cast<int64_t>(sum)) / divident` vs `static_cast<double>(Hugeint::Cast<long double>(sum) / divident)`",
+      "extension/core_functions/aggregate/algebraic/avg.cpp:102-150 finalize of IntegerAverageOperation / IntegerAverageOperationHugeint / HugeintAverageOperation, mirrored by the kernel",
+      "extension/core_functions/aggregate/algebraic/avg.cpp:276-277 `make_uniq<AverageDecimalBindData>(Hugeint::Cast<double>(Hugeint::POWERS_OF_TEN[DecimalType::GetScale(decimal_type)]))`",
+      "src/function/aggregate/distributive/count.cpp:217-221 `if (!expr.IsDistinct() && !input.child_stats[0].CanHaveNull()) { ... expr.function = CountStarFun::GetFunction();`",
+      "src/include/duckdb/function/function_serialization.hpp:52 `DeserializeFunction - cant find catalog entry for function %s`",
+      "src/optimizer/deliminator.cpp:118-131 accepts only avg, min, max",
+      "src/optimizer/late_dimension_join.cpp:296-303 accepts only sum, min, max",
+      "extension/tpcds/dsdgen/queries/13.sql:4-5 `avg(ss_ext_wholesale_cost)`, `sum(ss_ext_wholesale_cost)`",
+      "extension/tpch/dbgen/queries/q01.sql:4-10 `sum(l_quantity)`, `sum(l_extendedprice)`, `avg(l_quantity)`, `avg(l_extendedprice)`, `avg(l_discount)`"
+    ]
+  },
+  "audit_cost_usd": 0.7173212
+}

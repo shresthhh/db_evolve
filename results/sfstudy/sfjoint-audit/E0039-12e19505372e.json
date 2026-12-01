@@ -1,0 +1,84 @@
+{
+  "id": "E0039",
+  "sha": "12e19505372eef5015bfee1aab0662c8e80db338",
+  "subject": "E0039: Parallel range-partitioned combine+scan in perfect hash aggregate, enabling it for large dense integer group keys",
+  "files": [
+    "src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp",
+    "src/execution/perfect_aggregate_hashtable.cpp",
+    "src/execution/physical_plan/plan_aggregate.cpp",
+    "src/include/duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp",
+    "src/include/duckdb/execution/perfect_aggregate_hashtable.hpp",
+    "src/storage/arena_allocator.cpp"
+  ],
+  "static": {
+    "added_lines": 220,
+    "removed_lines": 28,
+    "conditions": 20,
+    "numeric_constants": [
+      "65536"
+    ],
+    "string_literals": [
+      "\"duckdb/parallel/task_scheduler.hpp\"",
+      "\"duckdb/storage/buffer_manager.hpp\"",
+      "\"group is set\""
+    ]
+  },
+  "accepted_gain": 1.0116902132222043,
+  "accepted_faster": {
+    "q01@sf1": 1.09,
+    "q02@sf10": 1.07,
+    "q03@sf1": 1.14,
+    "q08@sf1": 1.1,
+    "q12@sf1": 1.05,
+    "q15@sf1": 1.26,
+    "q15@sf10": 1.2,
+    "q15@sf100": 1.19,
+    "q15@sf3": 1.21,
+    "q15@sf30": 1.24,
+    "q17@sf3": 1.05,
+    "q20@sf1": 1.12
+  },
+  "audit": {
+    "mechanism": "DuckDB's perfect-hash aggregate keeps one array per thread, indexed directly by the integer group key. Before this change, every thread's array was merged serially under a lock into a global array, and one thread scanned the result. Arrays with at least 65536 slots are now kept per thread. Source threads claim disjoint 64k-slot ranges, merge each range into the first thread's array without a lock, and emit it, so combine and scan both run in parallel. The planner now also chooses this operator above the 12-bit default (perfect_ht_threshold), up to 21 bits, when the estimated input has several rows per slot, the aggregate states are fixed-size and the per-thread tables fit in a memory budget. Separately, ArenaAllocator::Reallocate now handles an arena that has never allocated; previously only a debug assert covered that case.",
+    "trigger": "PLANNER (`CanUsePerfectHashAggregate`, plan_aggregate.cpp). It is reached only for a GROUP BY that has groups and that did not already qualify for the partitioned aggregate.\n\nConditions that already existed:\n- One grouping set and no grouping functions (line 135).\n- Every group key is physically INT8..INT64 or UINT8..UINT64, with min/max statistics.\n- No DISTINCT aggregate, and every aggregate has a combine callback.\n- Each key's bits come from `range += 2; RequiredBitsForValue(range)`.\n\nNew: the early bail-out changes to `perfect_hash_bits > MaxValue<idx_t>(threshold, DENSE_PERFECT_HT_MAX_BITS)`. When `perfect_hash_bits > threshold` (default 12), all of these must also hold:\n- `threshold != 0`\n- `op.groups.size() <= 2` and `op.children.size() == 1`\n- Each aggregate has no `order_bys`, no `HasStateDestructorCallback()`, and `TypeIsConstantSize` for its return type and all inputs.\n- `op.children[0]->estimated_cardinality >= max(4, state_width / 2) * 2^bits`, where state_width is 1 plus the aligned state sizes.\n- `total_slots * state_width * (threads + 1) <= max_memory / 4`\n\nThe test uses the optimizer's estimated cardinality. It does not look at the real distinct count or at runtime row counts. \"Dense\" therefore means estimated rows per slot of the power-of-two key range, not the share of slots that are occupied.\n\nEXECUTOR: the parallel combine and scan run when `PerfectHTTotalGroups(op.required_bits) >= PERFECT_HT_PARALLEL_COMBINE_THRESHOLD` (65536 slots, i.e. 16+ bits). There is no type restriction here. If a user sets perfect_ht_threshold above 15, variable-size states such as string_agg also go through this path, because the fixed-size check applies only above the threshold.\n\nThere are no table-name, column-name, literal or query-shape tests in the code.",
+    "constants": "- DENSE_PERFECT_HT_MAX_BITS = 21 (2M slots). Empirical. The author reports a synthetic 40M-row count benchmark: 127 vs 302 ms at 20 bits, 190 vs 300 ms at 21 bits, 291 vs 297 ms (tie) at 22 bits. That gives a cache/TLB-type rationale, but the crossover depends on machine, thread count and state width. The cap also just admits TPC-H sf10 customer keys (1.5M) and part keys (2M). The issue's target was q13@sf10, which needs 21 bits, so workload influence cannot be ruled out; the measured crossover does support the value on its own. Just outside (22 bits): ordinary hash aggregate. Since the code rounds up to powers of two, a key range of about 2.1M flips the plan.\n- DENSE_PERFECT_HT_MIN_ROWS_PER_SLOT = 4. Tuned. The author notes that a 1-row rule improved q13 by 7% but was 17% slower at a true density of about 1, so the stricter value was kept even though it lost the target query. That is evidence against overfitting. Just below 4 estimated rows per slot: hash aggregate.\n- state_width / 2 rows per slot for wide states. An empirical linear rule motivated by one measurement (about 120-byte state at 8 rows per slot: 158 vs 116 ms, a loss). The factor 1/2 has no derivation. It exceeds 4 once state_width reaches 10 bytes, so for most real aggregates this rule sets the bar rather than the 4.\n- max_memory / 4 and (threads + 1). A conventional safety margin with an arbitrary fraction. It is a plan-time check only: the tables are allocated directly (`make_unsafe_uniq_array_uninitialized`) and this path cannot spill. Outside it: hash aggregate.\n- groups <= 2. Arbitrary simplification with no stated reason. Three small integer keys totalling 13+ bits stay on hash aggregate, although 3 keys within 12 bits are still accepted.\n- PERFECT_HT_PARALLEL_COMBINE_THRESHOLD = 65536 slots. A work-granularity value, equal to the range size, with no tuning evidence given. Between 13 and 15 bits the planner extension applies, but combine is still serial under the lock and the scan uses one range.\n- PERFECT_HT_RANGE_SIZE = 65536 slots. A task-granularity choice. A 16-bit table has only one range, so it gets no parallelism, and 17 bits gets at most 2 source threads (`MaxThreads` returns range_count). TPC-H sf10 suppkey, with about 100k values, needs 17 bits (my calculation), so q15 gets only 2-way combine parallelism; much of its gain probably comes from direct addressing (inference, not measured).",
+    "natural_class": "Aggregations with many input rows over one or two integer, date or other integer-backed keys whose combined min/max range fits in 13 to 21 bits, using simple aggregates (count, sum, min, max, avg on fixed-size types, bool_or, FILTER). This is common in star schemas and telemetry: dense surrogate keys, device ids, or day x store.\n\nExamples that are not from TPC-H:\n1. `SELECT device_id, count(*), max(temperature) FROM readings GROUP BY device_id;` with device_id in 1..500000 (19 bits) and, say, 100M rows. It uses the parallel 64k-range combine if the memory check passes.\n2. `SELECT store_id, sale_date, sum(qty) FROM sales GROUP BY store_id, sale_date;` with 500 stores (9 bits) and 3 years of dates (11 bits), so 20 bits, and tens of millions of rows. The required rows per slot depend on the sum state's width.\n3. At 14 bits, `SELECT page_id, count(*) FROM clicks GROUP BY page_id` with 10k pages gets the new plan choice but not the parallel combine.\n\nNot helped: varchar keys, sparse ids (a 64-bit hash, or a range over 2^21), count(DISTINCT), min/max on varchar, string_agg and list, and queries whose child cardinality is underestimated. Risk: if the estimate is far too high (for example, a selective filter estimated at a default selectivity), each thread still initialises a full table and every slot is scanned, with no runtime fallback.",
+    "fallback": "If any planner guard fails, `CanUsePerfectHashAggregate` returns false and the unchanged PhysicalHashAggregate is built. At or below the configured threshold the planner decision is as before.\n\nFor tables under 65536 slots, Combine is still the serial merge into gstate.ht under the lock. The source uses the same new code with one range covering the whole table, so this is refactored but logically equivalent; it creates a per-source-thread arena and uses ParallelSource with MaxThreads = 1.\n\nTwo behaviour changes remain outside the dense planner guard:\n- If a user sets perfect_ht_threshold to 16 or higher, tables with at least 65536 slots now take the parallel path, including for variable-size states.\n- perfect_ht_threshold is no longer a strict cap. Only 0 disables the feature: a setting of 1..20 can still yield up to 21-bit perfect tables when the dense guards pass.\n\nThere is no runtime fallback or spilling once the perfect operator is chosen. The arena change is always active and affects only Reallocate on an arena with no head block. The commit touches only six source files and adds no regression test (git diff --stat HEAD~1 HEAD).",
+    "label": "heuristic",
+    "label_reason": "The executor part, a lock-free range-partitioned parallel combine and scan, is a standard technique and would be general on its own. The planner part is cost-based in spirit, with density, state-width and memory checks over any integer keys and no benchmark names, literals or query shapes. However, whether the path is taken rests on hand-set constants: a 21-bit cap, 4 rows per slot, state_width/2, a 2-group limit and max_memory/4. These were measured on one machine, with sf10 as the only valid benchmark scale, and the 21-bit cap happens to cover the sf10 customer and part key ranges. It is not a special case: the author reports large gains on synthetic non-TPC-H data, and kept a stricter density rule that cost the targeted query q13. The reported benchmark effect is concentrated in q15 (-19.4%) with a geomean of -2.2%. I did not re-run any measurement. An upstream version would probably want a proper cost model or different constants, would make the new cap part of the setting, and would add tests.",
+    "citations": [
+      "src/execution/physical_plan/plan_aggregate.cpp:24: `static constexpr idx_t DENSE_PERFECT_HT_MAX_BITS = 21;`",
+      "src/execution/physical_plan/plan_aggregate.cpp:26: `static constexpr idx_t DENSE_PERFECT_HT_MIN_ROWS_PER_SLOT = 4;`",
+      "src/execution/physical_plan/plan_aggregate.cpp:135: `if (op.grouping_sets.size() > 1 || !op.grouping_functions.empty())`",
+      "src/execution/physical_plan/plan_aggregate.cpp:153: `// we only support simple integer types for perfect hashing`",
+      "src/execution/physical_plan/plan_aggregate.cpp:180: `if (!NumericStats::HasMinMax(nstats))`",
+      "src/execution/physical_plan/plan_aggregate.cpp:232-234: `range += 2; ... RequiredBitsForValue(...)` (power-of-two rounding of the key range)",
+      "src/execution/physical_plan/plan_aggregate.cpp:238: `if (perfect_hash_bits > MaxValue<idx_t>(threshold, DENSE_PERFECT_HT_MAX_BITS))`",
+      "src/execution/physical_plan/plan_aggregate.cpp:246: `if (aggregate.IsDistinct() || !aggregate.function.HasStateCombineCallback())`",
+      "src/execution/physical_plan/plan_aggregate.cpp:251-261: `if (aggregate.order_bys || aggregate.function.HasStateDestructorCallback() || !TypeIsConstantSize(...))`",
+      "src/execution/physical_plan/plan_aggregate.cpp:265: `if (threshold == 0) { // perfect hash aggregates are disabled`",
+      "src/execution/physical_plan/plan_aggregate.cpp:272: `if (op.groups.size() > 2 || op.children.size() != 1)`",
+      "src/execution/physical_plan/plan_aggregate.cpp:277-278: `MaxValue<idx_t>(DENSE_PERFECT_HT_MIN_ROWS_PER_SLOT, state_width / 2); if (op.children[0]->estimated_cardinality < min_rows_per_slot * total_slots)`",
+      "src/execution/physical_plan/plan_aggregate.cpp:284: `if (total_slots * state_width * (threads + 1) > max_memory / 4)`",
+      "src/execution/physical_plan/plan_aggregate.cpp:339: `if (can_use_simple_aggregation && CanUsePartitionedAggregate(...))` (tried before the perfect path)",
+      "src/execution/physical_plan/plan_aggregate.cpp:347,355: `if (CanUsePerfectHashAggregate(context, op, required_bits))`, else `Make<PhysicalHashAggregate>(...)`",
+      "src/common/settings.json:912-916: `\"name\": \"perfect_ht_threshold\" ... \"default_value\": \"12\"`",
+      "src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp:84: `PERFECT_HT_PARALLEL_COMBINE_THRESHOLD = 65536`",
+      "src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp:86: `PERFECT_HT_RANGE_SIZE = 65536`",
+      "src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp:100: `parallel_combine(PerfectHTTotalGroups(op.required_bits) >= PERFECT_HT_PARALLEL_COMBINE_THRESHOLD)`",
+      "src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp:210-216: `if (gstate.parallel_combine) { ... local_hts.push_back(std::move(lstate.ht)); } else { gstate.ht->Combine(*lstate.ht); }`",
+      "src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp:227: `range_size(parallel ? PERFECT_HT_RANGE_SIZE : total_groups)`",
+      "src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp:231-232: `idx_t MaxThreads() override { return range_count;`",
+      "src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp:237: `auto range_idx = next_range++;`",
+      "src/execution/operator/aggregate/physical_perfecthash_aggregate.cpp:299-303: `scan_ht->CombineRange(*gstate.local_hts[i], begin, end, lstate.allocator);`",
+      "src/execution/perfect_aggregate_hashtable.cpp:29,39: `make_unsafe_uniq_array_uninitialized<data_t>(tuple_size * total_groups)` and initialization of all total_groups slots per thread-local table",
+      "src/execution/perfect_aggregate_hashtable.cpp:172-192: `CombineRange(... begin, end, ...)` loops `for (idx_t i = begin; i < end; i++)` and sets `group_is_set[i] = true`",
+      "src/include/duckdb/execution/operator/aggregate/physical_perfecthash_aggregate.hpp:45-47: `bool ParallelSource() const override { return true; }`",
+      "src/storage/arena_allocator.cpp:101-106: `if (!head) { // nothing allocated from this arena yet ... memcpy(result, pointer, MinValue(old_size, size));`",
+      ".dbe/review/issue.md: `4M groups (22 bits): 291 vs 297 ms, a tie, so the cap is 21` (author's measurement)",
+      ".dbe/review/issue.md: `With a 1-row-per-slot rule q13 did take the perfect path and went -7% ... I kept the stricter guard` (author's note)",
+      ".dbe/review/issue.md: `At about 120 bytes of state per slot with 8 rows per slot the perfect path lost (158 vs 116 ms)` (author's note)"
+    ]
+  },
+  "audit_cost_usd": 0.5647262
+}

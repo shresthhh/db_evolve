@@ -1,0 +1,70 @@
+{
+  "id": "E0002",
+  "sha": "55dfecf8e235b1ac03c6b3e9c8aceb8c9b3369af",
+  "subject": "E0002: Rewrite correlated same-table aggregate into window over outer input",
+  "files": [
+    "src/optimizer/deliminator.cpp"
+  ],
+  "static": {
+    "added_lines": 282,
+    "removed_lines": 0,
+    "conditions": 41,
+    "numeric_constants": [],
+    "string_literals": [
+      "\"avg\"",
+      "\"duckdb/catalog/catalog_entry/table_catalog_entry.hpp\"",
+      "\"duckdb/planner/expression/bound_aggregate_expression.hpp\"",
+      "\"duckdb/planner/expression/bound_window_expression.hpp\"",
+      "\"duckdb/planner/operator/logical_projection.hpp\"",
+      "\"duckdb/planner/operator/logical_window.hpp\"",
+      "\"max\"",
+      "\"min\"",
+      "\"seq_scan\""
+    ]
+  },
+  "accepted_gain": 1.0597028531956012,
+  "accepted_faster": {
+    "q17@sf100": 2.27
+  },
+  "audit": {
+    "mechanism": "After normal delim-join removal, the Deliminator looks for a correlated scalar aggregate (avg/min/max) over base table T, correlated on key k, where the outer query already inner-joins T to a second, filtered base table X on that same key. Instead of scanning T a second time, joining it to the distinct outer keys and hash-aggregating, the engine now computes the aggregate as an unbounded-frame window over the outer join T JOIN X, partitioned by X's rowid, so T is scanned once. This is the known subquery-to-window (\"WinMagic\"-style) rewrite. Rowid partitioning avoids needing a uniqueness proof on X. In exchange, the whole join result is materialised in a window operator.",
+    "trigger": "All conditions are structural. There are no row-count or cost tests. The pass runs at the end of Deliminator::Optimize, after filter pushdown and before join ordering, on any remaining LOGICAL_DELIM_JOIN.\n(1) Delim join type is INNER, LEFT or SINGLE, unflipped, with `conditions.size() != 1` rejected, an equality condition, and exactly one duplicate-eliminated column (lines 141-153).\n(2) RHS is exactly PROJECTION over AGGREGATE over an INNER COMPARISON_JOIN with one COMPARE_EQUAL condition. One join side is a bare DELIM_GET and the other a bare base-table scan (lines 156-180). One group key and one grouping set at most; the group key is the delim key or the scan key. So any LogicalFilter, extra table or second correlation column in the subquery is rejected.\n(3) The join key is integer-physical or VARCHAR (lines 192-195).\n(4) Every aggregate is avg over SMALLINT/INTEGER/BIGINT/DECIMAL (not INT128), or min/max over an integer physical type. It must be on a plain column, with no DISTINCT/FILTER/ORDER BY (lines 112-131). sum, count, and avg/min/max over DOUBLE are excluded.\n(5) LHS is directly one INNER COMPARISON_JOIN with one `=` condition (lines 220-227). One side is a bare scan of the same table with `get.table_filters.Equals(inner_get.table_filters)` and the same key column. The other is a scan of X (optionally under a FILTER) with at least one non-IS_NOT_NULL filter (lines 232-256).\n(6) The correlated column and the delim-join condition column must both be the join key, on either side (line 250). Scans must be plain DuckDB seq_scan tables (no projection ids, sample, dynamic filters etc., lines 60-62).",
+    "constants": "There are no numeric thresholds. The gates are shape and type gates.\n- `has_filter` on X (lines 77-82): a crude yes/no selectivity proxy. It mirrors the existing HasSelection test (lines 394-419), which also treats any non-IS_NOT_NULL table filter or FILTER operator as selective. It does not measure selectivity: a filter passing 99% of X qualifies, so the window materialises nearly all of T JOIN X. The author's notes concede \"The earlier in-memory regression for wide, unselective inputs remains; a cardinality guard could address it\". Just outside (X unfiltered): no rewrite.\n- Aggregate whitelist (lines 112-131): justified by order-independent exactness for avg and by identical results. The author says sum/count \"are also exact with rowid partitioning\" but left them out, so these are omissions, not soundness limits.\n- Exactly one join, one key, one X table, one correlated column (lines 150-151, 172-173, 224-225): implementation limits, and the author notes \"more than one relation in X would need row_number\". Just outside each one the old delim-join plan is kept.\n- Key type restricted to integer/VARCHAR (192-195): a soundness argument that equal keys must be identical. No value depends on the benchmark's data sizes.",
+    "natural_class": "Queries of the form \"fact rows joined to a filtered dimension, compared with a per-key avg/min/max over the same fact table\", with exactly two tables in the outer FROM. I derived these from the code and did not run them.\n\n1) orders(customer_id INT, amount DECIMAL(12,2)), customer(id INT, country VARCHAR):\nSELECT o.amount FROM orders o, customer c\nWHERE o.customer_id = c.id AND c.country = 'DE'\n  AND o.amount > (SELECT 2 * avg(o2.amount) FROM orders o2 WHERE o2.customer_id = c.id);\n\n2) readings(device_id INT, temp INT, ts TIMESTAMP), device(id INT, site VARCHAR):\nSELECT r.ts FROM readings r JOIN device d ON r.device_id = d.id\nWHERE d.site = 'plant-7'\n  AND r.temp = (SELECT max(r2.temp) FROM readings r2 WHERE r2.device_id = r.device_id);\n\nClose relatives that do NOT take the path: the textbook \"employee earning above the department average\" over one table (the LHS must be a join, line 220); a third table in the outer FROM; any predicate on o that is absent from o2, since the table filters must be equal; sum/count subqueries, unless rewritten first; DOUBLE measures; two-column correlation. By the same reading, TPC-DS q32 and q92 do not match, because their outer and inner sides involve a date_dim join.\n\nWithin TPC-H, reading the query texts suggests only q17 matches: q02's min subquery is over a multi-table join, and q20 uses sum. The author reports timing only q17 and that q02 still plans as a delim join. I did not run the other queries.",
+    "fallback": "If any check fails before line 266, TryRewriteAggregateAsWindow returns false with the plan untouched, since all mutation happens after \"All checks passed\" (line 266). The delim join runs as before. The pass is reached only after the candidates.empty() early return, so plans with no delim join are unaffected. Delim joins whose selection is judged absent are converted to ordinary joins by the pre-existing code and are never considered, because the pass tests for LOGICAL_DELIM_JOIN. After the rewrite, WINDOW_SELF_JOIN (optimizer.cpp:198) does not appear to undo it, because WindowSelfJoinOptimizer::CanOptimize accepts only GET, EXPRESSION_GET, PROJECTION, AGGREGATE, DUMMY_SCAN and FILTER children, and here the child is a comparison join. There is no cost-based fallback once the shape matches. Disabling the deliminator optimizer removes the path. The diff adds no test file.",
+    "label": "heuristic",
+    "label_reason": "The technique is a published, general one and the code uses no TPC-H name, constant or size. Natural non-TPC-H queries hit it. But the matcher accepts essentially one plan shape, the one q17 produces: a two-table outer join, a bare same-table subquery, one key, one filtered X and a small aggregate whitelist. q17 appears to be the only TPC-H query that matches, and the most familiar relatives miss: single-table self-average, three-table outer joins, sum/count, DOUBLE measures. It also has no cardinality guard: the only selectivity test is the presence of some filter on X, so an unselective, wide X regresses in memory by the author's own account. That makes it a narrow, unguarded instance of a sound technique. It would likely be acceptable upstream after broadening and adding a cost check, so heuristic rather than general. It is close to special_case, but the shape also occurs in ordinary analytical queries.",
+    "citations": [
+      "src/optimizer/deliminator.cpp:60 `return table && table->IsDuckTable() && get.function.name == \"seq_scan\"` (plain base-table scan)",
+      "src/optimizer/deliminator.cpp:77 `Unfiltered scans are not worth it, the window would have to materialize (at least) the entire other table`",
+      "src/optimizer/deliminator.cpp:80 `has_filter = has_filter || filter.second->filter_type != TableFilterType::IS_NOT_NULL;` (yes/no filter gate)",
+      "src/optimizer/deliminator.cpp:113 `if (aggr.IsDistinct() || aggr.filter || aggr.order_bys || aggr.children.size() != 1 ||`",
+      "src/optimizer/deliminator.cpp:118 `if (aggr.function.name == \"avg\")` and :131 `return (aggr.function.name == \"min\" || aggr.function.name == \"max\") && TypeIsInteger(type.InternalType());`",
+      "src/optimizer/deliminator.cpp:136 `becomes` / :137 `PROJECTION(WINDOW(T JOIN X ON T.k = X.k, PARTITION BY X.rowid))`",
+      "src/optimizer/deliminator.cpp:141 `switch (delim_join.join_type)` INNER/LEFT/SINGLE",
+      "src/optimizer/deliminator.cpp:150 `delim_join.conditions.size() != 1 || !IsEqualityJoinCondition(delim_join.conditions[0]) ||`",
+      "src/optimizer/deliminator.cpp:156 `if (delim_join.children[1]->type != LogicalOperatorType::LOGICAL_PROJECTION)`",
+      "src/optimizer/deliminator.cpp:172 `if (inner_join.join_type != JoinType::INNER`",
+      "src/optimizer/deliminator.cpp:178 `!IsPlainTableScan(*inner_join.children[1 - delim_idx])` (T in subquery must be bare scan)",
+      "src/optimizer/deliminator.cpp:192 `if (!TypeIsInteger(inner_key->return_type.InternalType()) &&`",
+      "src/optimizer/deliminator.cpp:220 `if (delim_join.children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN)`",
+      "src/optimizer/deliminator.cpp:224 `if (outer_join.join_type != JoinType::INNER` with :225 `outer_join.conditions.size() != 1`",
+      "src/optimizer/deliminator.cpp:239 `!get.table_filters.Equals(inner_get.table_filters)`",
+      "src/optimizer/deliminator.cpp:250 `if ((delim_col->binding != outer_key->binding && delim_col->binding != other_key->binding) ||`",
+      "src/optimizer/deliminator.cpp:266 `All checks passed - the projection replaces the delim join`",
+      "src/optimizer/deliminator.cpp:287 `GetOrAddColumn(*other_get, ColumnIndex(COLUMN_IDENTIFIER_ROW_ID))`",
+      "src/optimizer/deliminator.cpp:299 `window_expr->partitions.push_back(` (partition by X.rowid, lines 299-302 set the unbounded frame)",
+      "src/optimizer/deliminator.cpp:333 `if (candidates.empty())` early return",
+      "src/optimizer/deliminator.cpp:373 `RewriteAggregatesAsWindows(op, op);` (call site, after the old pass)",
+      "src/optimizer/deliminator.cpp:394 `bool Deliminator::HasSelection(const LogicalOperator &op)` (existing filter-present proxy)",
+      "src/optimizer/optimizer.cpp:180 `RunOptimizer(OptimizerType::DELIMINATOR` (after filter pushdown at :156, before join order at :205)",
+      "src/optimizer/optimizer.cpp:198 `RunOptimizer(OptimizerType::WINDOW_SELF_JOIN`",
+      "src/optimizer/window_self_join.cpp `if (!CanOptimize(*window.children[0]))` (its accepted child list excludes comparison joins)",
+      "extension/tpch/dbgen/queries/q17.sql:12 `0.2 * avg(l_quantity)` (q17 over lineitem, part)",
+      ".dbe/review/issue.md `The earlier in-memory regression for wide, unselective inputs remains; a cardinality guard could address it.`",
+      ".dbe/review/issue.md `sum/count are also exact with rowid partitioning`",
+      ".dbe/review/issue.md `q17 on the only available database (sf10)` and `A q02-shaped query still plans as a delim join, no window.`"
+    ]
+  },
+  "audit_cost_usd": 0.4750242
+}
