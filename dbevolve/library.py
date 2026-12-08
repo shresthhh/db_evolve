@@ -71,7 +71,7 @@ def make_variants(cfg, engine: Engine, changes: list[dict]) -> list[dict]:
     for c in changes:
         if c.get("same_as") or c.get("sha"):
             continue
-        c.pop("skipped", None)
+        c.pop("skipped", None)  # retried: an earlier version of this tool marked changes wrongly
         tag = f"dbe/library/{c['label']}"
         have = engine.git("rev-parse", "--verify", "--quiet", f"{tag}^{{commit}}", check=False)
         if have:
@@ -100,19 +100,38 @@ def run(cfg, engine: Engine, h: Harness, batch_size: int = 8, runs: list[str] | 
     write_json(path, changes)
     changes = make_variants(cfg, engine, changes)
     write_json(path, changes)
-    todo = [c for c in changes if c.get("sha")]
+    # build every variant first; one that compiles only with an earlier change is set aside
+    for c in changes:
+        if c.get("sha") and not c.get("skipped") and not engine.artifact(c["sha"]).exists():
+            try:
+                engine.binary(c["sha"], log_file=cfg.work / "logs" / f"library-{c['label']}.log")
+            except RuntimeError:
+                c["skipped"] = "does not build on v0 alone (uses code from an earlier change)"
+                log(f"{c['label']}: skipped, {c['skipped']}")
+            write_json(path, changes)
+    # batch membership is fixed once assigned, so finished batches stay valid when the list changes
+    for bdir in sorted(out.glob("batch-*/report.json")):
+        n = int(bdir.parent.name.split("-")[1])
+        for lab in json.loads(bdir.read_text())["versions"]:
+            for c in changes:
+                if c["label"] == lab:
+                    c["batch"] = n
+    todo = [c for c in changes if c.get("sha") and not c.get("skipped")]
+    nxt = max([c.get("batch", -1) for c in changes] + [-1]) + 1
+    free = [c for c in todo if "batch" not in c]
+    for i, c in enumerate(free):
+        c["batch"] = nxt + i // batch_size
+    write_json(path, changes)
     dup = sum(1 for c in changes if c.get("same_as"))
     skip = sum(1 for c in changes if c.get("skipped"))
-    log(f"library: {len(changes)} accepted changes; {len(todo)} to time, {dup} duplicates, {skip} do not apply alone")
+    log(f"library: {len(changes)} accepted changes; {len(todo)} to time, {dup} duplicates, {skip} do not apply or build alone")
     v0 = engine.base_sha()
-    for i in range(0, len(todo), batch_size):
-        bdir = out / f"batch-{i // batch_size:02d}"
+    for n in sorted({c["batch"] for c in todo}):
+        bdir = out / f"batch-{n:02d}"
         if (bdir / "report.json").exists():
             continue
-        batch = todo[i:i + batch_size]
-        for c in batch:
-            engine.binary(c["sha"], log_file=cfg.work / "logs" / f"library-{c['label']}.log")
-        log(f"library batch {i // batch_size}: {', '.join(c['label'] for c in batch)}")
+        batch = [c for c in todo if c["batch"] == n]
+        log(f"library batch {n}: {', '.join(c['label'] for c in batch)}")
         report.write(h, {"v0": v0, **{c["label"]: c["sha"] for c in batch}}, bdir)
     m = matrix(cfg)
     log(f"library: matrix of {len(m['changes'])} changes x {len(m['items'])} items written")
