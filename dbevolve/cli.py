@@ -234,6 +234,25 @@ def _accepted_commits(engine, run) -> list[tuple[str, str]]:
     return [(line.split()[1].rstrip(":"), line.split()[0]) for line in out.splitlines() if line.strip()]
 
 
+def cmd_library(args):
+    """Plan A: every accepted change from every run, alone on v0, timed on every item."""
+    from . import library
+    cfg, engine, wl, h = _ctx(args)
+    runs = [r for r in (args.runs or "").split(",") if r] or None
+    if args.prepare_only:
+        out = cfg.results / "library"
+        out.mkdir(parents=True, exist_ok=True)
+        changes = library.read_json(out / "changes.json") or library.collect(cfg, engine, runs)
+        changes = library.make_variants(cfg, engine, changes)
+        library.write_json(out / "changes.json", changes)
+        for c in changes:
+            print(f"{c['label']:<24} {'dup of ' + c['same_as'] if c.get('same_as') else 'SKIP' if c.get('skipped') else c['sha'][:12]:<34} {c['title'][:70]}")
+        print(f"{len(changes)} changes: {sum(1 for c in changes if c.get('sha'))} to time, "
+              f"{sum(1 for c in changes if c.get('same_as'))} duplicates, {sum(1 for c in changes if c.get('skipped'))} do not apply alone")
+        return
+    library.run(cfg, engine, h, args.batch_size, runs)
+
+
 def cmd_ablate(args):
     """Each accepted change applied alone to v0, and removed alone from the last release."""
     cfg, engine, wl, h = _ctx(args)
@@ -540,6 +559,12 @@ def main(argv=None) -> int:
     p.add_argument("--run")
     p.add_argument("--include-best", action="store_true", help="also evaluate the unreleased current best")
     p.set_defaults(fn=cmd_report)
+    p = sub.add_parser("library", help="plan A: time every accepted change alone on v0, on every item")
+    p.add_argument("--runs", help="comma-separated run ids (default: every run except dry, pilot, merges)")
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--prepare-only", action="store_true", help="only collect the changes and make the variants")
+    p.set_defaults(fn=cmd_library)
+
     p = sub.add_parser("ablate")
     p.add_argument("--run")
     p.set_defaults(fn=cmd_ablate)
