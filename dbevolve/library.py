@@ -32,8 +32,13 @@ def _runs(cfg) -> list[str]:
                   if (p / "ledger.jsonl").exists() and not p.name.startswith(SKIP_RUNS))
 
 
+def _diff(engine: Engine, base: str, cand: str) -> str:
+    """The full patch, unstripped (Engine.git strips output, which corrupts a patch's last line)."""
+    return sh(["git", "diff", "--binary", base, cand], cwd=engine.repo)[1]
+
+
 def _patch_id(engine: Engine, base: str, cand: str) -> str:
-    diff = engine.git("diff", base, cand)
+    diff = _diff(engine, base, cand)
     p = subprocess.run(["git", "patch-id", "--stable"], input=diff, text=True, capture_output=True,
                        cwd=engine.repo)
     return (p.stdout.split() or [""])[0]
@@ -64,15 +69,16 @@ def make_variants(cfg, engine: Engine, changes: list[dict]) -> list[dict]:
     v0 = engine.base_sha()
     slot = engine.slot(1)
     for c in changes:
-        if c.get("same_as") or c.get("sha") or c.get("skipped"):
+        if c.get("same_as") or c.get("sha"):
             continue
+        c.pop("skipped", None)
         tag = f"dbe/library/{c['label']}"
         have = engine.git("rev-parse", "--verify", "--quiet", f"{tag}^{{commit}}", check=False)
         if have:
             c["sha"] = have
             continue
         engine.checkout(slot, v0)
-        diff = engine.git("diff", "--binary", c["base"], c["candidate"])
+        diff = _diff(engine, c["base"], c["candidate"])
         p = subprocess.run(["git", "apply", "--3way", "--index", "-"], input=diff, text=True,
                            capture_output=True, cwd=slot)
         if p.returncode != 0:
