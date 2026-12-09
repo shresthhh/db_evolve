@@ -30,7 +30,9 @@ sky() {
     step "skydiscover: $t"
     out=$S/sky-$t; mkdir -p $out
     ck=$(ls -d $out/out/checkpoints/checkpoint_* 2>/dev/null | sort -t_ -k2 -n | tail -1)
-    ( cd ~/skydiscover && DBE_CONFIG=$ROOT/work/configs/sky-$t.toml DBE_SLOT=2 DBE_SKY_LOG=$out/evals.jsonl \
+    # every SkyDiscover model call (including guide/paradigm calls) goes through the local proxy
+    ( cd ~/skydiscover && export OPENAI_API_BASE=http://127.0.0.1:4000/v1 OPENAI_API_KEY=sk-local-skycompare \
+        ANTHROPIC_API_KEY=sk-local-skycompare && DBE_CONFIG=$ROOT/work/configs/sky-$t.toml DBE_SLOT=2 DBE_SKY_LOG=$out/evals.jsonl \
       uv run skydiscover optimize $ROOT/skycompare/initial_program.txt $ROOT/skycompare/evaluator.py \
         -c $S/$t/config.yaml -o $out/out -i 16 ${ck:+--checkpoint $ck} ) && touch $S/sky-$t.done
   done
