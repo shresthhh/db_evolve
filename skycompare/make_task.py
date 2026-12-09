@@ -88,7 +88,8 @@ def main():
         "max_iterations": a.iterations,
         "checkpoint_interval": 1,
         "log_level": "INFO",
-        "llm": {"models": [{"name": "claude-opus-5-5", "weight": 1.0}],
+        "llm": {"models": [{"name": "claude-opus-5-5", "weight": 1.0,   # per model, or SkyDiscover sends claude-* to Anthropic
+                            "api_base": "http://127.0.0.1:4000/v1", "api_key": "sk-local-skycompare"}],
                 "api_base": "http://127.0.0.1:4000/v1", "api_key": "sk-local-skycompare",
                 "temperature": 0.7, "max_tokens": 32000, "timeout": 1800, "retries": 3, "retry_delay": 30},
         "search": {"type": a.search, "num_context_programs": 4, "database": {"random_seed": 42}},
