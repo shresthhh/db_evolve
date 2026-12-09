@@ -4,9 +4,9 @@
 model_list:
   - model_name: claude-opus-5-5
     litellm_params:
-      model: anthropic/claude-opus-5-5
-      api_base: os.environ/DBE_ANTHROPIC_BASE
-      api_key: os.environ/ANTHROPIC_API_KEY
+      model: openai/claude-opus-5-5          # the gateway's OpenAI-compatible endpoint (Bearer key)
+      api_base: os.environ/DBE_OPENAI_BASE
+      api_key: os.environ/DBE_GATEWAY_KEY
 litellm_settings:
   callbacks: usage_log.handler
   drop_params: true
