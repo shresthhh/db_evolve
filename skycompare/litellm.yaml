@@ -1,0 +1,14 @@
+# LiteLLM proxy: SkyDiscover speaks the OpenAI API; this forwards to Claude (same API key and gateway as
+# db_evolve's fallback) and records every call's token usage (usage_log.py). The key comes from the
+# environment at run time, never from this file.
+model_list:
+  - model_name: claude-opus-5-5
+    litellm_params:
+      model: anthropic/claude-opus-5-5
+      api_base: os.environ/DBE_ANTHROPIC_BASE
+      api_key: os.environ/ANTHROPIC_API_KEY
+litellm_settings:
+  callbacks: usage_log.handler
+  drop_params: true
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
