@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import shutil
 import time
 from pathlib import Path
 
@@ -77,37 +78,75 @@ def _log(rec: dict) -> None:
             f.write(json.dumps(rec) + "\n")
 
 
-def evaluate(program_path: str) -> dict:
-    t0 = time.time()
-    text = Path(program_path).read_text()
-    rec: dict = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "program_chars": len(text)}
-
-    def done(score: float, stage: str, feedback: str, **extra) -> dict:
-        rec.update(score=score, stage=stage, seconds=round(time.time() - t0, 1), **extra)
-        _log(rec)
-        return {"combined_score": score, "speedup": score, "artifacts": {"stage": stage, "feedback": feedback[:6000]}}
-
-    edits = parse(text)
-    rec["edits"] = len(edits)
-    if not edits:
-        if "@@@ FILE" in text:
-            return done(0.0, "parse", "The script mentions @@@ FILE but no block parsed.\n\n" + FORMAT)
-        return done(1.0, "unchanged", "No edits: this is the unmodified engine (speedup 1.0).")
-
+def _setup():
     cfg = config.load(os.environ["DBE_CONFIG"])
     engine, wl = Engine(cfg), Workload(cfg)
     h = Harness(cfg, engine, wl)
     v0 = engine.base_sha()
     slot = engine.slot(int(os.environ.get("DBE_SLOT", "2")))
     engine.checkout(slot, v0)
+    return cfg, engine, wl, h, v0, slot
+
+
+def _commit(engine, slot, msg):
+    """Commit the slot's changes; return the sha, or None when nothing changed."""
+    engine.git("add", "-A", cwd=slot)
+    if not engine.git("diff", "--cached", "--name-only", cwd=slot):
+        return None
+    sh(["git", *GIT_ID, "commit", "-q", "-m", msg], cwd=slot)
+    return engine.git("rev-parse", "HEAD", cwd=slot)
+
+
+def _recorder(t0, rec):
+    def done(score: float, stage: str, feedback: str, **extra) -> dict:
+        rec.update(score=score, stage=stage, seconds=round(time.time() - t0, 1), **extra)
+        _log(rec)
+        return {"combined_score": score, "speedup": score, "artifacts": {"stage": stage, "feedback": feedback[:6000]}}
+    return done
+
+
+def evaluate(program_path: str) -> dict:
+    """Score a SkyDiscover Optimize candidate: an edit script."""
+    t0 = time.time()
+    text = Path(program_path).read_text()
+    rec: dict = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "program_chars": len(text)}
+    done = _recorder(t0, rec)
+    edits = parse(text)
+    rec["edits"] = len(edits)
+    if not edits:
+        if "@@@ FILE" in text:
+            return done(0.0, "parse", "The script mentions @@@ FILE but no block parsed.\n\n" + FORMAT)
+        return done(1.0, "unchanged", "No edits: this is the unmodified engine (speedup 1.0).")
+    cfg, engine, wl, h, v0, slot = _setup()
     err = apply(slot, edits)
     if err:
         return done(0.0, "apply", err + "\n\n" + FORMAT)
-    engine.git("add", "-A", cwd=slot)
-    if not engine.git("diff", "--cached", "--name-only", cwd=slot):
+    cand = _commit(engine, slot, "skydiscover candidate")
+    if cand is None:
         return done(1.0, "unchanged", "The edits change nothing: this is the unmodified engine (speedup 1.0).")
-    sh(["git", *GIT_ID, "commit", "-q", "-m", "skydiscover candidate"], cwd=slot)
-    cand = engine.git("rev-parse", "HEAD", cwd=slot)
+    return _score(cfg, engine, wl, h, v0, slot, cand, rec, done)
+
+
+def evaluate_tree(impl: str, upto: str = "timing", out: str | None = None) -> dict:
+    """Score a SkySynth candidate: a whole DuckDB source tree (no .git). It is copied over v0 in the
+    slot (unchanged files keep their timestamps, so builds stay incremental) and then goes through
+    exactly the gates and timing an edit script goes through. upto="tests" stops after the correctness
+    gates (the test suite); upto="build" stops after the build and copies the binary to `out`."""
+    t0 = time.time()
+    src = Path(impl).resolve()
+    rec: dict = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "impl": str(src), "upto": upto}
+    done = _recorder(t0, rec)
+    if not (src / "src").is_dir() or not (src / "CMakeLists.txt").is_file():
+        return done(0.0, "layout", f"{src} is not a DuckDB source tree (no src/ or CMakeLists.txt).")
+    cfg, engine, wl, h, v0, slot = _setup()
+    sh(["rsync", "-rlc", "--delete", "--exclude=/.git", "--exclude=/build/", f"{src}/", f"{slot}/"])
+    cand = _commit(engine, slot, "skysynth candidate")
+    if cand is None:
+        return done(1.0, "unchanged", "The tree is identical to v1.5.6: this is the unmodified engine (speedup 1.0).")
+    return _score(cfg, engine, wl, h, v0, slot, cand, rec, done, upto=upto, out=out)
+
+
+def _score(cfg, engine, wl, h, v0, slot, cand, rec, done, upto="timing", out=None) -> dict:
     rec["sha"] = cand
     diff = engine.diff(v0, cand)
     rec["diff_lines"] = diff.count("\n")
@@ -123,6 +162,11 @@ def evaluate(program_path: str) -> dict:
     if not ok:
         return done(0.0, "build", out)
     engine.store(cand, binary)
+    if upto == "build":
+        if out:
+            Path(out).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(binary, out)
+        return done(1.0, "built", f"Builds. Binary: {out or engine.artifact(cand)}")
     try:
         c = gates.correctness(h, cand)
     except EngineError as e:
@@ -136,6 +180,9 @@ def evaluate(program_path: str) -> dict:
         return done(0.0, "generic SQL suite", "Queries on an unrelated schema no longer match:\n"
                     + "\n".join(f"- {s}" for s in sm[:10]))
 
+    if upto == "tests":
+        return done(1.0, "correct", "Builds and passes every correctness check (visible and hidden "
+                    "parameter settings, other data, the other templates, the generic SQL suite).")
     train = h.instances("train")
     r = h.interleaved({"A": v0, "B": cand}, h.b["ab_order"], train)
     if r["failures"]["B"]:
@@ -153,4 +200,8 @@ def evaluate(program_path: str) -> dict:
 
 if __name__ == "__main__":   # SkyDiscover runs in its own Python; it calls this and reads one JSON line
     import sys
-    print(json.dumps(evaluate(sys.argv[1])))
+    if sys.argv[1] in ("--tree", "--tree-tests", "--tree-build"):
+        upto = {"--tree": "timing", "--tree-tests": "tests", "--tree-build": "build"}[sys.argv[1]]
+        print(json.dumps(evaluate_tree(sys.argv[2], upto, sys.argv[3] if len(sys.argv) > 3 else None)))
+    else:
+        print(json.dumps(evaluate(sys.argv[1])))
