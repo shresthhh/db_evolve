@@ -1,0 +1,876 @@
+{
+  "template": "q18",
+  "ours": {
+    "rows": [
+      {
+        "n": 1,
+        "id": "E0001",
+        "outcome": "accepted",
+        "title": "Blocked perfect-hash aggregate for storage-clustered single int key",
+        "cost_usd": 2.9957008000000003,
+        "tokens": {
+          "output": 70014,
+          "input": 154,
+          "cache_write": 204195,
+          "cache_read": 5173687
+        },
+        "candidate": "f186477d784d6d6b6dfe87e6b3ea5752e3e06b2f"
+      },
+      {
+        "n": 2,
+        "id": "E0002",
+        "outcome": "accepted",
+        "title": "Small-build join key IN-list reaches clustered probe scans (keep equi-key uncompressed + larger zonemap IN cap)",
+        "cost_usd": 0.8418450000000001,
+        "tokens": {
+          "output": 39210,
+          "input": 110,
+          "cache_write": 158440,
+          "cache_read": 2266116
+        },
+        "candidate": "56d3dedfa4e9df39a8f3bd7ffdc01ccd45d531fc"
+      },
+      {
+        "n": 3,
+        "id": "E0003",
+        "outcome": "accepted",
+        "title": "HAVING-on-aggregate selectivity + SEMI containment estimate so tiny IN-subquery side builds",
+        "cost_usd": 0.8022195999999999,
+        "tokens": {
+          "output": 27025,
+          "input": 82,
+          "cache_write": 126942,
+          "cache_read": 1276798
+        },
+        "candidate": "4c4e73c63110da2dbeb06cfaa07283c8960ed3cf"
+      },
+      {
+        "n": 4,
+        "id": "E0004",
+        "outcome": "accepted",
+        "title": "Run-cached fused slot lookup in blocked perfect-HT AddChunk",
+        "cost_usd": 0.9140592,
+        "tokens": {
+          "output": 24061,
+          "input": 76,
+          "cache_write": 108854,
+          "cache_read": 1031809
+        },
+        "candidate": "c4359d0fdf0dc7d847a6f54ee03e64c56990bda8"
+      },
+      {
+        "n": 5,
+        "id": "E0005",
+        "outcome": "retired",
+        "title": "Bitmap+rank slot index for monotone blocks in blocked perfect HT",
+        "cost_usd": 1.4686258,
+        "tokens": {
+          "output": 45741,
+          "input": 88,
+          "cache_write": 116540,
+          "cache_read": 1916138
+        },
+        "candidate": null
+      },
+      {
+        "n": 6,
+        "id": "E0006",
+        "outcome": "accepted",
+        "title": "Branchless run-head extraction in blocked PHT single-key AddChunk",
+        "cost_usd": 0.5151854,
+        "tokens": {
+          "output": 21137,
+          "input": 52,
+          "cache_write": 74857,
+          "cache_read": 624371
+        },
+        "candidate": "14439768e189c8e02ad4ca670de8d789039165ae"
+      },
+      {
+        "n": 7,
+        "id": "E0007",
+        "outcome": "accepted",
+        "title": "Run-segmented SUM/COUNT update in blocked PHT single-key AddChunk",
+        "cost_usd": 1.7758676000000002,
+        "tokens": {
+          "output": 37235,
+          "input": 108,
+          "cache_write": 113753,
+          "cache_read": 2452036
+        },
+        "candidate": "8dfcd5fe241a133a0e9696cd8c0a7109fb688ed8"
+      },
+      {
+        "n": 8,
+        "id": "E0008",
+        "outcome": "accepted",
+        "title": "HAVING threshold prefilter inside blocked perfect-HT scan",
+        "cost_usd": 1.6013960000000005,
+        "tokens": {
+          "output": 39180,
+          "input": 94,
+          "cache_write": 123122,
+          "cache_read": 1850232
+        },
+        "candidate": "18c36f1d58cd891702d0f8ebf35a8e651424949d"
+      },
+      {
+        "n": 9,
+        "id": "E0009",
+        "outcome": "accepted",
+        "title": "Compact-state pre-pass skips blocks with no HAVING survivors in blocked PHT scan",
+        "cost_usd": 0.4904130000000001,
+        "tokens": {
+          "output": 17167,
+          "input": 50,
+          "cache_write": 81649,
+          "cache_read": 617725
+        },
+        "candidate": "de9e9a6c95701f84979fb5e2c4cc3a4316288199"
+      },
+      {
+        "n": 10,
+        "id": "E0010",
+        "outcome": "retired",
+        "title": "Skip compressed materialization of a single integral group key that will use the blocked perfect HT",
+        "cost_usd": 0.4951924,
+        "tokens": {
+          "output": 18561,
+          "input": 64,
+          "cache_write": 74323,
+          "cache_read": 958760
+        },
+        "candidate": null
+      },
+      {
+        "n": 11,
+        "id": "E0011",
+        "outcome": "retired",
+        "title": "Template-copy state initialization for perfect-HT pages",
+        "cost_usd": 0.3325467999999999,
+        "tokens": {
+          "output": 11851,
+          "input": 34,
+          "cache_write": 51507,
+          "cache_read": 387993
+        },
+        "candidate": null
+      },
+      {
+        "n": 12,
+        "id": "E0012",
+        "outcome": "accepted",
+        "title": "Defer shared-block merges of blocked PHT from serialized Combine to the parallel source",
+        "cost_usd": 1.0600469999999997,
+        "tokens": {
+          "output": 29840,
+          "input": 78,
+          "cache_write": 108340,
+          "cache_read": 1364765
+        },
+        "candidate": "8046f8b3ca0c49e9f1e21c6a7b57427224d6fba3"
+      },
+      {
+        "n": 13,
+        "id": "E0013",
+        "outcome": "accepted",
+        "title": "Per-vector zonemap skip from bitpacking group headers",
+        "cost_usd": 3.6695671999999995,
+        "tokens": {
+          "output": 73170,
+          "input": 188,
+          "cache_write": 209572,
+          "cache_read": 6920462
+        },
+        "candidate": "9f149c55a76acddd903e0ca091fd54ab3c7f3ce0"
+      },
+      {
+        "n": 14,
+        "id": "E0014",
+        "outcome": "accepted",
+        "title": "Fused run-sum in blocked PHT head extraction",
+        "cost_usd": 0.6565804,
+        "tokens": {
+          "output": 27839,
+          "input": 62,
+          "cache_write": 112716,
+          "cache_read": 894295
+        },
+        "candidate": "d7558bac1bc834cead3d9f2bddde3bb093ef872d"
+      },
+      {
+        "n": 15,
+        "id": "E0015",
+        "outcome": "retired",
+        "title": "Fused span DELTA_FOR/FOR decode in BitpackingScanPartial",
+        "cost_usd": 0.5484530000000001,
+        "tokens": {
+          "output": 21615,
+          "input": 88,
+          "cache_write": 79915,
+          "cache_read": 1264924
+        },
+        "candidate": null
+      },
+      {
+        "n": 16,
+        "id": "E0016",
+        "outcome": "accepted",
+        "title": "Bundle: skip CM of blocked-PHT group key + template-copy PHT page init",
+        "cost_usd": 0.6713744,
+        "tokens": {
+          "output": 27944,
+          "input": 96,
+          "cache_write": 109810,
+          "cache_read": 1493819
+        },
+        "candidate": "b55468280a6c2e6e3413cbdac03f38fdb4cae6c5"
+      }
+    ],
+    "best": [
+      {
+        "n": 1,
+        "label": "ours-E0001",
+        "sha": "f186477d784d6d6b6dfe87e6b3ea5752e3e06b2f"
+      },
+      {
+        "n": 2,
+        "label": "ours-E0002",
+        "sha": "56d3dedfa4e9df39a8f3bd7ffdc01ccd45d531fc"
+      },
+      {
+        "n": 3,
+        "label": "ours-E0003",
+        "sha": "4c4e73c63110da2dbeb06cfaa07283c8960ed3cf"
+      },
+      {
+        "n": 4,
+        "label": "ours-E0004",
+        "sha": "c4359d0fdf0dc7d847a6f54ee03e64c56990bda8"
+      },
+      {
+        "n": 6,
+        "label": "ours-E0006",
+        "sha": "14439768e189c8e02ad4ca670de8d789039165ae"
+      },
+      {
+        "n": 7,
+        "label": "ours-E0007",
+        "sha": "8dfcd5fe241a133a0e9696cd8c0a7109fb688ed8"
+      },
+      {
+        "n": 8,
+        "label": "ours-E0008",
+        "sha": "18c36f1d58cd891702d0f8ebf35a8e651424949d"
+      },
+      {
+        "n": 9,
+        "label": "ours-E0009",
+        "sha": "de9e9a6c95701f84979fb5e2c4cc3a4316288199"
+      },
+      {
+        "n": 12,
+        "label": "ours-E0012",
+        "sha": "8046f8b3ca0c49e9f1e21c6a7b57427224d6fba3"
+      },
+      {
+        "n": 13,
+        "label": "ours-E0013",
+        "sha": "9f149c55a76acddd903e0ca091fd54ab3c7f3ce0"
+      },
+      {
+        "n": 14,
+        "label": "ours-E0014",
+        "sha": "d7558bac1bc834cead3d9f2bddde3bb093ef872d"
+      },
+      {
+        "n": 16,
+        "label": "ours-E0016",
+        "sha": "b55468280a6c2e6e3413cbdac03f38fdb4cae6c5"
+      }
+    ],
+    "cost_usd": 28.967397,
+    "api_cost_usd": 11.545176000000001
+  },
+  "sky": {
+    "rows": [
+      {
+        "n": 0,
+        "stage": "unchanged",
+        "score": 1.0,
+        "calls": 0,
+        "tokens": {},
+        "sha": null
+      },
+      {
+        "n": 1,
+        "stage": "timed",
+        "score": 1.0705,
+        "calls": 26,
+        "tokens": {
+          "output": 43261,
+          "input": 1669825,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": "02f8ff0db65e0c80907f092b3a956957e5fe5b69"
+      },
+      {
+        "n": 2,
+        "stage": "parse",
+        "score": 0.0,
+        "calls": 6,
+        "tokens": {
+          "output": 27683,
+          "input": 498592,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 3,
+        "stage": "parse",
+        "score": 0.0,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 3280,
+          "input": 39504,
+          "cache_write": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 4,
+        "stage": "timed",
+        "score": 1.0967,
+        "calls": 0,
+        "tokens": {},
+        "sha": "369ff616681a9b00c1c7ce4dcaaf26698b21a42e"
+      },
+      {
+        "n": 5,
+        "stage": "timed",
+        "score": 1.0736,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 2651,
+          "input": 42398,
+          "cache_write": 0
+        },
+        "sha": "ae4b2bfeaec14cfcf4eab7762af869fa2c1611d2"
+      },
+      {
+        "n": 6,
+        "stage": "apply",
+        "score": 0.0,
+        "calls": 2,
+        "tokens": {
+          "output": 6987,
+          "input": 90869,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 7,
+        "stage": "timed",
+        "score": 1.0757,
+        "calls": 0,
+        "tokens": {},
+        "sha": "6595e227f5ce2e55728e2a5a65569e97e2123a20"
+      },
+      {
+        "n": 8,
+        "stage": "apply",
+        "score": 0.0,
+        "calls": 3,
+        "tokens": {
+          "output": 5927,
+          "input": 143899,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 9,
+        "stage": "timed",
+        "score": 1.0622,
+        "calls": 0,
+        "tokens": {},
+        "sha": "ab9c42094653e7a67fafc9f8343f7773ebd771a1"
+      },
+      {
+        "n": 10,
+        "stage": "timed",
+        "score": 1.0644,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 3302,
+          "input": 46438,
+          "cache_write": 0
+        },
+        "sha": "43269ac5097ea256965509ad7b31668fa515b5b6"
+      },
+      {
+        "n": 11,
+        "stage": "timed",
+        "score": 1.0674,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 2836,
+          "input": 48670,
+          "cache_write": 0
+        },
+        "sha": "8d9b4de46993c5f09282bc98b86d999ee410e679"
+      },
+      {
+        "n": 12,
+        "stage": "timed",
+        "score": 1.0974,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 3364,
+          "input": 48146,
+          "cache_write": 0
+        },
+        "sha": "f63b189adb44a2ebee55cc21daf40200ceafac4c"
+      },
+      {
+        "n": 13,
+        "stage": "timed",
+        "score": 1.0711,
+        "calls": 5,
+        "tokens": {
+          "output": 6351,
+          "input": 212073,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": "3366a1f5d3ace2d76c8851be8a46902e1715edf2"
+      },
+      {
+        "n": 14,
+        "stage": "timed",
+        "score": 1.0402,
+        "calls": 2,
+        "tokens": {
+          "output": 4323,
+          "input": 111423,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": "7cd45de199411045ed3c92e29509ad54c31284d3"
+      },
+      {
+        "n": 15,
+        "stage": "apply",
+        "score": 0.0,
+        "calls": 3,
+        "tokens": {
+          "output": 10066,
+          "input": 163474,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 16,
+        "stage": "apply",
+        "score": 0.0,
+        "calls": 3,
+        "tokens": {
+          "output": 5814,
+          "input": 166468,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 17,
+        "stage": "timed",
+        "score": 1.1051,
+        "calls": 0,
+        "tokens": {},
+        "sha": "01093dcf029f4126ad5451183a398e88295a97c7"
+      }
+    ],
+    "best": [
+      {
+        "n": 1,
+        "label": "sky-01",
+        "sha": "02f8ff0db65e0c80907f092b3a956957e5fe5b69"
+      },
+      {
+        "n": 4,
+        "label": "sky-04",
+        "sha": "369ff616681a9b00c1c7ce4dcaaf26698b21a42e"
+      },
+      {
+        "n": 12,
+        "label": "sky-12",
+        "sha": "f63b189adb44a2ebee55cc21daf40200ceafac4c"
+      },
+      {
+        "n": 17,
+        "label": "sky-17",
+        "sha": "01093dcf029f4126ad5451183a398e88295a97c7"
+      }
+    ],
+    "calls_unassigned": 0
+  },
+  "final": {
+    "failures": {},
+    "engines": {
+      "v0": {
+        "visible": 1.0,
+        "visible_ms": 897.5,
+        "hidden": 1.0,
+        "hidden_ms": 912.8,
+        "per_binding": {
+          "q18.m0": 1.0,
+          "q18.m1": 1.0,
+          "q18.m2": 1.0,
+          "q18.m3": 1.0,
+          "q18.m4": 1.0,
+          "q18.m5": 1.0,
+          "q18.m6": 1.0,
+          "q18.m7": 1.0,
+          "q18.h0": 1.0,
+          "q18.h1": 1.0,
+          "q18.h2": 1.0,
+          "q18.h3": 1.0
+        }
+      },
+      "ours-E0001": {
+        "visible": 1.9069,
+        "visible_ms": 470.7,
+        "hidden": 1.9547,
+        "hidden_ms": 467.0,
+        "per_binding": {
+          "q18.m0": 1.918,
+          "q18.m1": 1.831,
+          "q18.m2": 1.869,
+          "q18.m3": 1.892,
+          "q18.m4": 1.906,
+          "q18.m5": 1.979,
+          "q18.m6": 1.948,
+          "q18.m7": 1.916,
+          "q18.h0": 1.949,
+          "q18.h1": 1.952,
+          "q18.h2": 1.961,
+          "q18.h3": 1.956
+        }
+      },
+      "ours-E0002": {
+        "visible": 2.373,
+        "visible_ms": 378.2,
+        "hidden": 2.3633,
+        "hidden_ms": 386.2,
+        "per_binding": {
+          "q18.m0": 2.378,
+          "q18.m1": 2.365,
+          "q18.m2": 2.37,
+          "q18.m3": 2.457,
+          "q18.m4": 2.357,
+          "q18.m5": 2.4,
+          "q18.m6": 2.313,
+          "q18.m7": 2.349,
+          "q18.h0": 2.355,
+          "q18.h1": 2.444,
+          "q18.h2": 2.33,
+          "q18.h3": 2.328
+        }
+      },
+      "ours-E0003": {
+        "visible": 2.8429,
+        "visible_ms": 315.7,
+        "hidden": 2.8696,
+        "hidden_ms": 318.1,
+        "per_binding": {
+          "q18.m0": 2.944,
+          "q18.m1": 2.789,
+          "q18.m2": 2.812,
+          "q18.m3": 2.943,
+          "q18.m4": 2.813,
+          "q18.m5": 2.901,
+          "q18.m6": 2.798,
+          "q18.m7": 2.752,
+          "q18.h0": 2.817,
+          "q18.h1": 2.909,
+          "q18.h2": 2.983,
+          "q18.h3": 2.776
+        }
+      },
+      "ours-E0004": {
+        "visible": 3.247,
+        "visible_ms": 276.4,
+        "hidden": 3.3246,
+        "hidden_ms": 274.6,
+        "per_binding": {
+          "q18.m0": 3.122,
+          "q18.m1": 3.161,
+          "q18.m2": 3.247,
+          "q18.m3": 3.427,
+          "q18.m4": 3.295,
+          "q18.m5": 3.299,
+          "q18.m6": 3.201,
+          "q18.m7": 3.239,
+          "q18.h0": 3.194,
+          "q18.h1": 3.4,
+          "q18.h2": 3.466,
+          "q18.h3": 3.25
+        }
+      },
+      "ours-E0006": {
+        "visible": 3.2201,
+        "visible_ms": 278.7,
+        "hidden": 3.3442,
+        "hidden_ms": 273.0,
+        "per_binding": {
+          "q18.m0": 3.227,
+          "q18.m1": 3.125,
+          "q18.m2": 3.211,
+          "q18.m3": 3.223,
+          "q18.m4": 3.264,
+          "q18.m5": 3.396,
+          "q18.m6": 3.172,
+          "q18.m7": 3.152,
+          "q18.h0": 3.252,
+          "q18.h1": 3.396,
+          "q18.h2": 3.392,
+          "q18.h3": 3.339
+        }
+      },
+      "ours-E0007": {
+        "visible": 3.4137,
+        "visible_ms": 262.9,
+        "hidden": 3.5704,
+        "hidden_ms": 255.7,
+        "per_binding": {
+          "q18.m0": 3.279,
+          "q18.m1": 3.235,
+          "q18.m2": 3.391,
+          "q18.m3": 3.52,
+          "q18.m4": 3.526,
+          "q18.m5": 3.573,
+          "q18.m6": 3.35,
+          "q18.m7": 3.457,
+          "q18.h0": 3.545,
+          "q18.h1": 3.573,
+          "q18.h2": 3.705,
+          "q18.h3": 3.465
+        }
+      },
+      "ours-E0008": {
+        "visible": 3.7691,
+        "visible_ms": 238.1,
+        "hidden": 3.8464,
+        "hidden_ms": 237.3,
+        "per_binding": {
+          "q18.m0": 3.641,
+          "q18.m1": 3.839,
+          "q18.m2": 3.675,
+          "q18.m3": 3.92,
+          "q18.m4": 3.722,
+          "q18.m5": 4.054,
+          "q18.m6": 3.661,
+          "q18.m7": 3.683,
+          "q18.h0": 3.765,
+          "q18.h1": 3.813,
+          "q18.h2": 3.987,
+          "q18.h3": 3.827
+        }
+      },
+      "ours-E0009": {
+        "visible": 4.1837,
+        "visible_ms": 214.5,
+        "hidden": 4.174,
+        "hidden_ms": 218.7,
+        "per_binding": {
+          "q18.m0": 4.16,
+          "q18.m1": 4.186,
+          "q18.m2": 4.138,
+          "q18.m3": 4.468,
+          "q18.m4": 4.163,
+          "q18.m5": 4.437,
+          "q18.m6": 4.004,
+          "q18.m7": 3.966,
+          "q18.h0": 3.899,
+          "q18.h1": 4.299,
+          "q18.h2": 4.341,
+          "q18.h3": 4.182
+        }
+      },
+      "ours-E0012": {
+        "visible": 4.4584,
+        "visible_ms": 201.3,
+        "hidden": 4.6465,
+        "hidden_ms": 196.5,
+        "per_binding": {
+          "q18.m0": 4.348,
+          "q18.m1": 4.419,
+          "q18.m2": 4.667,
+          "q18.m3": 4.654,
+          "q18.m4": 4.337,
+          "q18.m5": 4.543,
+          "q18.m6": 4.36,
+          "q18.m7": 4.372,
+          "q18.h0": 4.444,
+          "q18.h1": 4.617,
+          "q18.h2": 4.97,
+          "q18.h3": 4.583
+        }
+      },
+      "ours-E0013": {
+        "visible": 5.4091,
+        "visible_ms": 165.9,
+        "hidden": 5.5609,
+        "hidden_ms": 164.1,
+        "per_binding": {
+          "q18.m0": 5.165,
+          "q18.m1": 5.163,
+          "q18.m2": 5.41,
+          "q18.m3": 5.616,
+          "q18.m4": 5.798,
+          "q18.m5": 5.288,
+          "q18.m6": 5.418,
+          "q18.m7": 5.464,
+          "q18.h0": 5.393,
+          "q18.h1": 5.624,
+          "q18.h2": 5.806,
+          "q18.h3": 5.436
+        }
+      },
+      "ours-E0014": {
+        "visible": 6.3597,
+        "visible_ms": 141.1,
+        "hidden": 6.4526,
+        "hidden_ms": 141.5,
+        "per_binding": {
+          "q18.m0": 6.244,
+          "q18.m1": 6.003,
+          "q18.m2": 6.082,
+          "q18.m3": 6.762,
+          "q18.m4": 6.385,
+          "q18.m5": 6.462,
+          "q18.m6": 6.559,
+          "q18.m7": 6.427,
+          "q18.h0": 6.26,
+          "q18.h1": 6.697,
+          "q18.h2": 6.667,
+          "q18.h3": 6.211
+        }
+      },
+      "ours-E0016": {
+        "visible": 6.6621,
+        "visible_ms": 134.7,
+        "hidden": 6.8083,
+        "hidden_ms": 134.1,
+        "per_binding": {
+          "q18.m0": 6.162,
+          "q18.m1": 6.603,
+          "q18.m2": 6.504,
+          "q18.m3": 6.997,
+          "q18.m4": 6.864,
+          "q18.m5": 7.004,
+          "q18.m6": 6.564,
+          "q18.m7": 6.681,
+          "q18.h0": 6.948,
+          "q18.h1": 6.847,
+          "q18.h2": 7.014,
+          "q18.h3": 6.452
+        }
+      },
+      "sky-01": {
+        "visible": 1.087,
+        "visible_ms": 825.7,
+        "hidden": 1.1003,
+        "hidden_ms": 829.6,
+        "per_binding": {
+          "q18.m0": 1.082,
+          "q18.m1": 1.075,
+          "q18.m2": 1.082,
+          "q18.m3": 1.083,
+          "q18.m4": 1.092,
+          "q18.m5": 1.118,
+          "q18.m6": 1.104,
+          "q18.m7": 1.061,
+          "q18.h0": 1.098,
+          "q18.h1": 1.112,
+          "q18.h2": 1.11,
+          "q18.h3": 1.081
+        }
+      },
+      "sky-04": {
+        "visible": 1.0744,
+        "visible_ms": 835.4,
+        "hidden": 1.0833,
+        "hidden_ms": 842.6,
+        "per_binding": {
+          "q18.m0": 1.054,
+          "q18.m1": 1.017,
+          "q18.m2": 1.086,
+          "q18.m3": 1.092,
+          "q18.m4": 1.068,
+          "q18.m5": 1.116,
+          "q18.m6": 1.061,
+          "q18.m7": 1.106,
+          "q18.h0": 1.063,
+          "q18.h1": 1.092,
+          "q18.h2": 1.103,
+          "q18.h3": 1.076
+        }
+      },
+      "sky-12": {
+        "visible": 1.066,
+        "visible_ms": 841.9,
+        "hidden": 1.0914,
+        "hidden_ms": 836.4,
+        "per_binding": {
+          "q18.m0": 1.019,
+          "q18.m1": 1.025,
+          "q18.m2": 1.051,
+          "q18.m3": 1.103,
+          "q18.m4": 1.074,
+          "q18.m5": 1.094,
+          "q18.m6": 1.065,
+          "q18.m7": 1.102,
+          "q18.h0": 1.113,
+          "q18.h1": 1.084,
+          "q18.h2": 1.095,
+          "q18.h3": 1.074
+        }
+      },
+      "sky-17": {
+        "visible": 1.0738,
+        "visible_ms": 835.9,
+        "hidden": 1.082,
+        "hidden_ms": 843.6,
+        "per_binding": {
+          "q18.m0": 1.072,
+          "q18.m1": 1.042,
+          "q18.m2": 1.049,
+          "q18.m3": 1.072,
+          "q18.m4": 1.113,
+          "q18.m5": 1.101,
+          "q18.m6": 1.076,
+          "q18.m7": 1.067,
+          "q18.h0": 1.051,
+          "q18.h1": 1.086,
+          "q18.h2": 1.109,
+          "q18.h3": 1.082
+        }
+      }
+    }
+  }
+}

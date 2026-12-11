@@ -1,0 +1,586 @@
+{
+  "template": "q07",
+  "ours": {
+    "rows": [
+      {
+        "n": 1,
+        "id": "E0001",
+        "outcome": "accepted",
+        "title": "Exact key-bitmap scan filter for sparse perfect-hash-join builds",
+        "cost_usd": 3.2392132,
+        "tokens": {
+          "output": 79994,
+          "input": 220,
+          "cache_write": 249272,
+          "cache_read": 6548717
+        },
+        "candidate": "4697dc5a280cc28160e3b947a7cdb0a43197de86"
+      },
+      {
+        "n": 2,
+        "id": "E0002",
+        "outcome": "retired",
+        "title": "Fused single-pass integer range table filter",
+        "cost_usd": 0.7561666000000002,
+        "tokens": {
+          "output": 31243,
+          "input": 76,
+          "cache_write": 92329,
+          "cache_read": 1230660
+        },
+        "candidate": null
+      },
+      {
+        "n": 3,
+        "id": "E0003",
+        "outcome": "accepted",
+        "title": "Exact key bitmap instead of bloom filter for bounded-range integer hash-join builds",
+        "cost_usd": 1.4945588,
+        "tokens": {
+          "output": 36419,
+          "input": 102,
+          "cache_write": 120148,
+          "cache_read": 1910355
+        },
+        "candidate": "a5e55a98450ccabc9fed101af5704280205b5a6c"
+      },
+      {
+        "n": 4,
+        "id": "E0004",
+        "outcome": "accepted",
+        "title": "Software prefetch in join hash table probe and insert loops for large pointer tables",
+        "cost_usd": 0.6361260000000001,
+        "tokens": {
+          "output": 40844,
+          "input": 102,
+          "cache_write": 109862,
+          "cache_read": 1704462
+        },
+        "candidate": "f080a9f202f9f8c129dfe03c3c42c1614d7bac63"
+      },
+      {
+        "n": 5,
+        "id": "E0005",
+        "outcome": "retired",
+        "title": "Compact tiny filtered scan chunks inside the table scan before handing them to operators",
+        "cost_usd": 0.6361096000000002,
+        "tokens": {
+          "output": 25385,
+          "input": 58,
+          "cache_write": 63701,
+          "cache_read": 814759
+        },
+        "candidate": null
+      },
+      {
+        "n": 6,
+        "id": "E0006",
+        "outcome": "retired",
+        "title": "Sparse decode for later table filters when the earlier filters are selective",
+        "cost_usd": 1.1924418,
+        "tokens": {
+          "output": 31504,
+          "input": 88,
+          "cache_write": 102176,
+          "cache_read": 1976000
+        },
+        "candidate": null
+      },
+      {
+        "n": 7,
+        "id": "E0007",
+        "outcome": "retired",
+        "title": "Locality-preserving join hash for single integer keys (low bits = key, high bits = murmur) with probe-length fallback",
+        "cost_usd": 2.072108799999999,
+        "tokens": {
+          "output": 82454,
+          "input": 136,
+          "cache_write": 179253,
+          "cache_read": 4211834
+        },
+        "candidate": null
+      },
+      {
+        "n": 8,
+        "id": "E0008",
+        "outcome": "retired",
+        "title": "Compressed materialization for DECIMAL and DATE columns",
+        "cost_usd": 1.6024357999999996,
+        "tokens": {
+          "output": 81293,
+          "input": 202,
+          "cache_write": 210844,
+          "cache_read": 6104772
+        },
+        "candidate": null
+      },
+      {
+        "n": 9,
+        "id": "E0009",
+        "outcome": "retired",
+        "title": "Perfect HJ probe: reference probe columns when every probe key matched",
+        "cost_usd": 0.2529662,
+        "tokens": {
+          "output": 19218,
+          "input": 46,
+          "cache_write": 81957,
+          "cache_read": 512141
+        },
+        "candidate": "a97e24b5a06ec96311aa4ad8fa4d3e64f1c04e3f"
+      },
+      {
+        "n": 10,
+        "id": "E0010",
+        "outcome": "retired",
+        "title": "Bitpacking compression filter callback: fused unpack + range / exact-bitmap filter per 32-value block",
+        "cost_usd": 4.021521000000001,
+        "tokens": {
+          "output": 99692,
+          "input": 212,
+          "cache_write": 215725,
+          "cache_read": 9014097
+        },
+        "candidate": null
+      },
+      {
+        "n": 11,
+        "id": "E0011",
+        "outcome": "retired",
+        "title": "Radix-clustered pointer-table insert in join HT finalize",
+        "cost_usd": 0.8764510000000001,
+        "tokens": {
+          "output": 72751,
+          "input": 150,
+          "cache_write": 166273,
+          "cache_read": 4014376
+        },
+        "candidate": null
+      },
+      {
+        "n": 12,
+        "id": "E0012",
+        "outcome": "retired",
+        "title": "Prefetch + mode-specialised loop in sparse BitpackingSelect",
+        "cost_usd": 0.2844916,
+        "tokens": {
+          "output": 31354,
+          "input": 66,
+          "cache_write": 90318,
+          "cache_read": 1079843
+        },
+        "candidate": null
+      },
+      {
+        "n": 13,
+        "id": "E0013",
+        "outcome": "retired",
+        "title": "Fused unpack+FOR+delta select for DELTA_FOR bitpacked columns",
+        "cost_usd": 0.6826186000000001,
+        "tokens": {
+          "output": 43576,
+          "input": 88,
+          "cache_write": 119368,
+          "cache_read": 1681518
+        },
+        "candidate": null
+      },
+      {
+        "n": 14,
+        "id": "E0014",
+        "outcome": "retired",
+        "title": "Tighter pointer-table capacity for large join hash tables",
+        "cost_usd": 0.1877288,
+        "tokens": {
+          "output": 41456,
+          "input": 92,
+          "cache_write": 106493,
+          "cache_read": 2104023
+        },
+        "candidate": null
+      },
+      {
+        "n": 15,
+        "id": "E0015",
+        "outcome": "retired",
+        "title": "Allocation-free dictionary merge in VectorOperations::Copy for identity outer selections",
+        "cost_usd": 0.1548436,
+        "tokens": {
+          "output": 12136,
+          "input": 34,
+          "cache_write": 44873,
+          "cache_read": 361680
+        },
+        "candidate": null
+      },
+      {
+        "n": 16,
+        "id": "E0016",
+        "outcome": "retired",
+        "title": "Exact key bitmap pushed through compress_integral projections for large-range single-int joins",
+        "cost_usd": 1.5506781999999997,
+        "tokens": {
+          "output": 53884,
+          "input": 110,
+          "cache_write": 141849,
+          "cache_read": 3061433
+        },
+        "candidate": null
+      }
+    ],
+    "best": [
+      {
+        "n": 1,
+        "label": "ours-E0001",
+        "sha": "4697dc5a280cc28160e3b947a7cdb0a43197de86"
+      },
+      {
+        "n": 3,
+        "label": "ours-E0003",
+        "sha": "a5e55a98450ccabc9fed101af5704280205b5a6c"
+      },
+      {
+        "n": 4,
+        "label": "ours-E0004",
+        "sha": "f080a9f202f9f8c129dfe03c3c42c1614d7bac63"
+      }
+    ],
+    "cost_usd": 37.831295,
+    "api_cost_usd": 22.6585854
+  },
+  "sky": {
+    "rows": [
+      {
+        "n": 0,
+        "stage": "unchanged",
+        "score": 1.0,
+        "calls": 0,
+        "tokens": {},
+        "sha": null
+      },
+      {
+        "n": 1,
+        "stage": "apply",
+        "score": 0.0,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 4298,
+          "input": 39585,
+          "cache_write": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 2,
+        "stage": "parse",
+        "score": 0.0,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 3828,
+          "input": 42645,
+          "cache_write": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 3,
+        "stage": "timed",
+        "score": 0.9257,
+        "calls": 3,
+        "tokens": {
+          "output": 916,
+          "input": 140517,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": "f84452bc4d28d89ff3a47c4f9e8ed711582d2cca"
+      },
+      {
+        "n": 4,
+        "stage": "apply",
+        "score": 0.0,
+        "calls": 20,
+        "tokens": {
+          "output": 45305,
+          "input": 1493745,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 5,
+        "stage": "apply",
+        "score": 0.0,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 2796,
+          "input": 46357,
+          "cache_write": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 6,
+        "stage": "parse",
+        "score": 0.0,
+        "calls": 8,
+        "tokens": {
+          "output": 8264,
+          "input": 409686,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 7,
+        "stage": "parse",
+        "score": 0.0,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 3490,
+          "input": 44330,
+          "cache_write": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 8,
+        "stage": "apply",
+        "score": 0.0,
+        "calls": 4,
+        "tokens": {
+          "output": 4002,
+          "input": 196057,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 9,
+        "stage": "unchanged",
+        "score": 1.0,
+        "calls": 10,
+        "tokens": {
+          "output": 12961,
+          "input": 585353,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 10,
+        "stage": "apply",
+        "score": 0.0,
+        "calls": 25,
+        "tokens": {
+          "output": 35766,
+          "input": 1801572,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 11,
+        "stage": "unchanged",
+        "score": 1.0,
+        "calls": 5,
+        "tokens": {
+          "output": 4786,
+          "input": 220775,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 12,
+        "stage": "timed",
+        "score": 1.0253,
+        "calls": 0,
+        "tokens": {},
+        "sha": "d398b35e819e568060e989d062a034f041a9b6d9"
+      },
+      {
+        "n": 13,
+        "stage": "apply",
+        "score": 0.0,
+        "calls": 13,
+        "tokens": {
+          "output": 11016,
+          "input": 665686,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 14,
+        "stage": "parse",
+        "score": 0.0,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 2705,
+          "input": 46138,
+          "cache_write": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 15,
+        "stage": "parse",
+        "score": 0.0,
+        "calls": 1,
+        "tokens": {
+          "cache_read": 0,
+          "output": 2597,
+          "input": 46004,
+          "cache_write": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 16,
+        "stage": "parse",
+        "score": 0.0,
+        "calls": 2,
+        "tokens": {
+          "output": 5827,
+          "input": 62849,
+          "cache_write": 0,
+          "cache_read": 0
+        },
+        "sha": null
+      },
+      {
+        "n": 17,
+        "stage": "timed",
+        "score": 1.0227,
+        "calls": 0,
+        "tokens": {},
+        "sha": "d4b138615f5bdfc29c489599641bb9cecc39da83"
+      }
+    ],
+    "best": [
+      {
+        "n": 12,
+        "label": "sky-12",
+        "sha": "d398b35e819e568060e989d062a034f041a9b6d9"
+      }
+    ],
+    "calls_unassigned": 0
+  },
+  "final": {
+    "failures": {},
+    "engines": {
+      "v0": {
+        "visible": 1.0,
+        "visible_ms": 296.6,
+        "hidden": 1.0,
+        "hidden_ms": 301.6,
+        "per_binding": {
+          "q07.m0": 1.0,
+          "q07.m1": 1.0,
+          "q07.m2": 1.0,
+          "q07.m3": 1.0,
+          "q07.m4": 1.0,
+          "q07.m5": 1.0,
+          "q07.m6": 1.0,
+          "q07.m7": 1.0,
+          "q07.h0": 1.0,
+          "q07.h1": 1.0,
+          "q07.h2": 1.0,
+          "q07.h3": 1.0
+        }
+      },
+      "ours-E0001": {
+        "visible": 1.1201,
+        "visible_ms": 264.8,
+        "hidden": 1.109,
+        "hidden_ms": 272.0,
+        "per_binding": {
+          "q07.m0": 1.094,
+          "q07.m1": 1.124,
+          "q07.m2": 1.111,
+          "q07.m3": 1.129,
+          "q07.m4": 1.116,
+          "q07.m5": 1.081,
+          "q07.m6": 1.151,
+          "q07.m7": 1.154,
+          "q07.h0": 1.151,
+          "q07.h1": 1.089,
+          "q07.h2": 1.128,
+          "q07.h3": 1.071
+        }
+      },
+      "ours-E0003": {
+        "visible": 1.1915,
+        "visible_ms": 248.9,
+        "hidden": 1.198,
+        "hidden_ms": 251.8,
+        "per_binding": {
+          "q07.m0": 1.166,
+          "q07.m1": 1.188,
+          "q07.m2": 1.168,
+          "q07.m3": 1.176,
+          "q07.m4": 1.185,
+          "q07.m5": 1.162,
+          "q07.m6": 1.265,
+          "q07.m7": 1.225,
+          "q07.h0": 1.239,
+          "q07.h1": 1.154,
+          "q07.h2": 1.174,
+          "q07.h3": 1.226
+        }
+      },
+      "ours-E0004": {
+        "visible": 1.2787,
+        "visible_ms": 232.0,
+        "hidden": 1.3235,
+        "hidden_ms": 227.9,
+        "per_binding": {
+          "q07.m0": 1.236,
+          "q07.m1": 1.262,
+          "q07.m2": 1.256,
+          "q07.m3": 1.289,
+          "q07.m4": 1.243,
+          "q07.m5": 1.244,
+          "q07.m6": 1.343,
+          "q07.m7": 1.361,
+          "q07.h0": 1.353,
+          "q07.h1": 1.309,
+          "q07.h2": 1.289,
+          "q07.h3": 1.344
+        }
+      },
+      "sky-12": {
+        "visible": 1.0156,
+        "visible_ms": 292.1,
+        "hidden": 1.0443,
+        "hidden_ms": 288.9,
+        "per_binding": {
+          "q07.m0": 0.997,
+          "q07.m1": 1.011,
+          "q07.m2": 1.013,
+          "q07.m3": 1.02,
+          "q07.m4": 0.996,
+          "q07.m5": 0.967,
+          "q07.m6": 1.056,
+          "q07.m7": 1.066,
+          "q07.h0": 1.062,
+          "q07.h1": 1.032,
+          "q07.h2": 1.033,
+          "q07.h3": 1.05
+        }
+      }
+    }
+  }
+}
