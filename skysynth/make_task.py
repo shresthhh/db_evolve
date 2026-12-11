@@ -101,9 +101,10 @@ SCORE = """#!/usr/bin/env bash
 # Score $SKYDISCOVER_IMPL (a DuckDB source tree) with db_evolve's evaluator: build, correctness, timing.
 set -euo pipefail
 : "${{SKYDISCOVER_IMPL:?set SKYDISCOVER_IMPL to the candidate source tree}}"
-cd {root}
+impl="$(realpath "$SKYDISCOVER_IMPL")"
+{pre}cd {root}
 export DBE_CONFIG={cfg} DBE_SLOT=2 DBE_SKY_LOG={log}
-exec flock {slotlock} {py} -m dbevolve.skyeval {mode} "$(realpath "$SKYDISCOVER_IMPL")" {extra}
+exec flock {slotlock} {py} -m dbevolve.skyeval {mode} "$impl" {extra}
 """
 
 RUN_SQL = """#!/usr/bin/env bash
@@ -189,10 +190,10 @@ def main():
         forbidden=", ".join(e["forbidden_paths"]), max_lines=e["max_diff_lines"], scope=loop.scope_text(cfg),
         forbidden_read=forbidden_read, queries=queries, profile=profile, iterations=a.iterations))
     common = dict(root=ROOT, cfg=cfg.path, log=log, slotlock=slotlock, py=py)
-    write(ev / "score.sh", SCORE.format(mode="--tree", extra="", **common), True)
-    write(ev / "check.sh", SCORE.format(mode="--tree-tests", extra="", **common), True)
-    write(ev / "build.sh", SCORE.format(mode="--tree-build",
-                                        extra='"${1:-$(realpath "$SKYDISCOVER_IMPL")/../duckdb-candidate}"', **common), True)
+    write(ev / "score.sh", SCORE.format(mode="--tree", extra="", pre="", **common), True)
+    write(ev / "check.sh", SCORE.format(mode="--tree-tests", extra="", pre="", **common), True)
+    write(ev / "build.sh", SCORE.format(mode="--tree-build", extra='"$out"',
+                                        pre='out="$(realpath -m "${1:-$impl/../duckdb-candidate}")"\n', **common), True)
     write(ev / "run_sql.sh", RUN_SQL.format(sf=cfg["datasets"]["main"]["scale_factor"], machlock=cfg.work / ".machine.lock",
                                             db=dbfile, threads=cfg["bench"]["threads"]), True)
     write(ev / "tests" / "test.sh", TEST_SH, True)
