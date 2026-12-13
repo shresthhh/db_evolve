@@ -139,7 +139,11 @@ def evaluate_tree(impl: str, upto: str = "timing", out: str | None = None) -> di
     if not (src / "src").is_dir() or not (src / "CMakeLists.txt").is_file():
         return done(0.0, "layout", f"{src} is not a DuckDB source tree (no src/ or CMakeLists.txt).")
     cfg, engine, wl, h, v0, slot = _setup()
-    sh(["rsync", "-rlc", "--delete", "--exclude=/.git", "--exclude=/build/", f"{src}/", f"{slot}/"])
+    # v1.5.6 ships two symlinks in test data; SkySynth's checkpoints refuse symlinks, so they are left
+    # as they are in v0 whatever the tree holds (data/ is not editable anyway).
+    links = [l.split("\t", 1)[1] for l in engine.git("ls-files", "-s", cwd=slot).splitlines() if l.startswith("120000")]
+    sh(["rsync", "-rlc", "--delete", "--exclude=/.git", "--exclude=/build/", *[f"--exclude=/{l}" for l in links],
+        f"{src}/", f"{slot}/"])
     cand = _commit(engine, slot, "skysynth candidate")
     if cand is None:
         return done(1.0, "unchanged", "The tree is identical to v1.5.6: this is the unmodified engine (speedup 1.0).")

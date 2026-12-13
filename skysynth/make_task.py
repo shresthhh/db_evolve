@@ -170,6 +170,7 @@ def main():
     if not tree.exists():
         tree.mkdir(parents=True)
         subprocess.run(f"git -C {ref} archive {v0} | tar -x -C {tree}", shell=True, check=True)
+        subprocess.run(["find", str(tree), "-type", "l", "-delete"], check=True)   # checkpoints refuse symlinks
     v0bin = engine.binary(v0, slot_n=2)
 
     train = h.instances("train")

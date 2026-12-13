@@ -18,6 +18,7 @@ prompt="/skysynth build the system specified in $proj/task/task.md
 This run is unattended and headless: nobody will answer, so never ask the user anything; decide every open question yourself as the task's Decisions section says. Never end your turn until Phase 3 is done and run finish has exited 0 (or the run cannot continue): a headless run ends with your turn."
 cd "$proj"
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL     # plan login, like our loop
+export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0   # wait for background roles (default stops them after 10 min)
 export PATH="$HOME/skydiscover/.venv/bin:$HOME/.local/bin:$PATH"
 echo "$(date -u +%FT%TZ) start $t iters=$iters" >> "$out/run.log"
 claude -p "$prompt" --model claude-opus-5-5 --permission-mode bypassPermissions \
