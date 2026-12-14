@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from . import bench, config, data
-from .bench import Harness
+from .bench import Harness, run_threads
 from .config import ROOT
 from .util import read_json, write_json
 from .engine import Engine
@@ -166,7 +166,7 @@ def main(argv=None) -> int:
         if inst is None:
             print("usage: dbe-tool profile <instance>   (see `dbe-tool queries`)")
             return 1
-        with Session(binary, best_db(inst.dataset or "main"), cfg["bench"]["threads"]) as s:
+        with Session(binary, best_db(inst.dataset or "main"), *run_threads(cfg, True)[:1], cpus=run_threads(cfg, True)[1]) as s:
             print(explain_analyze(s, inst.sql, limit=20000))
         return 0
 
@@ -181,7 +181,7 @@ def main(argv=None) -> int:
         if not args:
             print('usage: dbe-tool sql [@sf30] "<statement>"')
             return 1
-        with Session(binary, best_db(dataset), cfg["bench"]["threads"], timeout=120) as s:
+        with Session(binary, best_db(dataset), *run_threads(cfg, True)[:1], timeout=120, cpus=run_threads(cfg, True)[1]) as s:
             try:
                 for stmt in [x for x in " ".join(args).split(";") if x.strip()]:
                     elapsed, out = s.run(stmt)

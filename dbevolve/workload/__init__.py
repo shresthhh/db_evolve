@@ -114,10 +114,14 @@ class Workload:
     def split_of(self, template: str) -> str:
         return next(s for s in SPLITS if template in self.split[s])
 
-    def instances(self, split: str, scale_factor: float, heldout: bool = False) -> list[Instance]:
-        """Parameter bindings for a split. `heldout=True` gives the hidden extra bindings (train only)."""
-        kind = "heldout" if heldout else "main"
-        n = self.w["heldout_bindings"] if heldout else self.w["instances_per_template"]
+    def instances(self, split: str, scale_factor: float, heldout: bool = False,
+                  test: bool = False) -> list[Instance]:
+        """Parameter bindings for a split. `heldout=True` gives the hidden extra bindings (train only),
+        used by the gates; `test=True` gives a third, disjoint-seed set (`workload.test_bindings`) that
+        nothing touches until the final report."""
+        kind = "test" if test else "heldout" if heldout else "main"
+        n = (self.w.get("test_bindings", 8) if test else
+             self.w["heldout_bindings"] if heldout else self.w["instances_per_template"])
         out = []
         for item in self.split[split]:
             t, dataset, sf = item, None, scale_factor

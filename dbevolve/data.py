@@ -19,6 +19,11 @@ from .util import log, read_json, write_json
 from .workload import Workload
 
 
+def bench_check_threads(cfg) -> int:
+    """Threads for untimed work (data generation): [bench] check_threads, else threads."""
+    return int(cfg["bench"].get("check_threads", cfg["bench"]["threads"]))
+
+
 def scale_factor(cfg: Config, name: str) -> float:
     return cfg["datasets"][name]["scale_factor"]
 
@@ -37,7 +42,7 @@ def ensure_dataset(cfg: Config, wl: Workload, baseline_binary: Path, name: str) 
     out.mkdir(parents=True)
     # generate into a file-backed database so large scale factors can spill to disk
     scratch = out / "generate.duckdb"
-    with Session(baseline_binary, scratch, cfg["bench"]["threads"], readonly=False, timeout=4 * 3600) as s:
+    with Session(baseline_binary, scratch, bench_check_threads(cfg), readonly=False, timeout=4 * 3600) as s:
         s.run(wl.datagen_sql(sf))
         rows = {}
         for t in wl.tables:
@@ -68,7 +73,7 @@ def ensure_db(cfg: Config, wl: Workload, binary: Path, sha: str, name: str) -> P
     for stale in (db, Path(str(db) + ".wal")):
         stale.unlink(missing_ok=True)
     start = time.perf_counter()
-    with Session(binary, db, cfg["bench"]["threads"], readonly=False, timeout=3600) as s:
+    with Session(binary, db, bench_check_threads(cfg), readonly=False, timeout=3600) as s:
         for t in wl.tables:
             s.run(f"CREATE TABLE {t} AS SELECT * FROM read_parquet('{src / (t + '.parquet')}')")
         s.run("CHECKPOINT")

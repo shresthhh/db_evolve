@@ -181,7 +181,7 @@ class Loop:
         lines += ["", "## Plans with operator timings (slowest templates)", ""]
         for t, _ in ranked[:4]:
             inst = next(i for i in train if i.item == t)
-            with self.h.session(best, inst.dataset or "main") as s:   # the item's own scale factor
+            with self.h.session(best, inst.dataset or "main", timing=True) as s:   # the item's own scale factor
                 lines += [f"### {inst.id}", "", "```sql", inst.sql, "```", "", "```", explain_analyze(s, inst.sql), "```", ""]
         text = "\n".join(lines)
         (self.run.dir / "profile.md").write_text(text)

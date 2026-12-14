@@ -22,11 +22,12 @@ class EngineError(RuntimeError):
 
 class Session:
     def __init__(self, binary: Path, db: Path | None, threads: int, readonly: bool = True,
-                 timeout: float = 300.0):
+                 timeout: float = 300.0, cpus: str = ""):
         self.timeout = timeout
         self.sentinel = f"__dbe_{uuid.uuid4().hex}__"
         self._err = tempfile.TemporaryFile()
-        args = [str(binary), "-init", os.devnull, "-csv"]
+        # cpus: pin the process to these CPUs (taskset list, e.g. "6"), as Bespoke OLAP pins its runs
+        args = (["taskset", "-c", cpus] if cpus else []) + [str(binary), "-init", os.devnull, "-csv"]
         if db is not None:
             if readonly:
                 args.append("-readonly")

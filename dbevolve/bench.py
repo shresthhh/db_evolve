@@ -18,7 +18,7 @@ class Harness:
         self.b = cfg["bench"]
 
     # --- plumbing ------------------------------------------------------------
-    def session(self, target, dataset: str) -> Session:
+    def session(self, target, dataset: str, timing: bool = False) -> Session:
         """`target` is a commit sha, or a (binary, db) pair for an uncommitted working-tree build;
         `db` is a file, or a function from dataset name to file (scale-factor mode times several)."""
         if isinstance(target, tuple):
@@ -27,12 +27,14 @@ class Harness:
         else:
             binary = self.engine.binary(target)
             db = data.ensure_db(self.cfg, self.wl, binary, target, dataset)
-        return Session(binary, db, self.b["threads"], timeout=self.b["statement_timeout_s"])
+        threads, cpus = run_threads(self.cfg, timing)
+        return Session(binary, db, threads, timeout=self.b["statement_timeout_s"], cpus=cpus)
 
-    def instances(self, split: str, dataset: str = "main", heldout: bool = False) -> list[Instance]:
+    def instances(self, split: str, dataset: str = "main", heldout: bool = False,
+                  test: bool = False) -> list[Instance]:
         if self.wl.item_datasets:   # scale-factor mode: every instance carries its own dataset
-            return self.wl.instances(split, 0.0, heldout=heldout)
-        return self.wl.instances(split, data.scale_factor(self.cfg, dataset), heldout=heldout)
+            return self.wl.instances(split, 0.0, heldout=heldout, test=test)
+        return self.wl.instances(split, data.scale_factor(self.cfg, dataset), heldout=heldout, test=test)
 
     # --- reference results ---------------------------------------------------
     def _ref_path(self, inst: Instance, dataset: str) -> Path:
@@ -59,7 +61,7 @@ class Harness:
 
     # --- one pass over a set of instances -----------------------------------
     def run_pass(self, target, instances: list[Instance], dataset: str, timed_runs: int,
-                 warmup_runs: int) -> tuple[dict, list]:
+                 warmup_runs: int, timing: bool = True) -> tuple[dict, list]:
         """Returns ({instance_id: [seconds, ...]}, [failure, ...]). Every run's output is verified.
         Instances that name their own dataset (scale-factor mode) run on it, one session per dataset."""
         groups: dict[str, list[Instance]] = {}
@@ -68,17 +70,17 @@ class Harness:
         times: dict[str, list[float]] = {}
         failures: list[dict] = []
         for ds, insts in groups.items():
-            t, f = self._run_pass_one(target, insts, ds, timed_runs, warmup_runs)
+            t, f = self._run_pass_one(target, insts, ds, timed_runs, warmup_runs, timing)
             times.update(t)
             failures.extend(f)
         return times, failures
 
     def _run_pass_one(self, target, instances: list[Instance], dataset: str, timed_runs: int,
-                      warmup_runs: int) -> tuple[dict, list]:
+                      warmup_runs: int, timing: bool = True) -> tuple[dict, list]:
         self.ensure_references(instances, dataset)
         times: dict[str, list[float]] = {}
         failures: list[dict] = []
-        s = self.session(target, dataset)
+        s = self.session(target, dataset, timing)
         try:
             for inst in instances:
                 want = self.reference(inst, dataset)
@@ -98,7 +100,7 @@ class Harness:
                                      "kind": inst.kind, "dataset": dataset, "reason": str(e)[:1500]})
                     if s.p.poll() is not None:  # crashed or timed out: start a fresh process
                         s.close()
-                        s = self.session(target, dataset)
+                        s = self.session(target, dataset, timing)
         finally:
             s.close()
         return times, failures
@@ -106,7 +108,7 @@ class Harness:
     def check(self, sha: str, instances: list[Instance], dataset: str) -> list[dict]:
         """Correctness only (one untimed execution per instance)."""
         with machine_lock(self.cfg.work):
-            return self.run_pass(sha, instances, dataset, timed_runs=1, warmup_runs=0)[1]
+            return self.run_pass(sha, instances, dataset, timed_runs=1, warmup_runs=0, timing=False)[1]
 
     # --- interleaved timing ----------------------------------------------------
     def interleaved(self, shas: dict[str, str], order: str, instances: list[Instance],
@@ -236,11 +238,24 @@ def borderline(d: dict, bar: dict) -> bool:
     return not d["accept"] and any(r <= 1 - bar["min_template_gain"] / 2 for r in d["train_template_ratios"].values())
 
 
+def run_threads(cfg: Config, timing: bool) -> tuple[int, str]:
+    """(threads, pinned CPUs) for a session. Timed runs use [bench] threads/cpus; untimed ones
+    (correctness checks, references, data generation) may use [bench] check_threads/check_cpus,
+    which default to the timing settings."""
+    b = cfg["bench"]
+    if timing:
+        return int(b["threads"]), str(b.get("cpus", ""))
+    return int(b.get("check_threads", b["threads"])), str(b.get("check_cpus", ""))
+
+
 # --- noise calibration ------------------------------------------------------------
 
 def _cal_path(cfg: Config) -> Path:
     ds = cfg["workload"].get("datasets")
     tag = "items-" + "-".join(data.tag(cfg, d) for d in ds) if ds else data.tag(cfg, "main")
+    b = cfg["bench"]
+    if b.get("cpus"):   # pinned timing (e.g. single-threaded, Bespoke-style) has its own noise floor
+        tag += f"-t{b['threads']}-cpu{str(b['cpus']).replace(',', '_')}"
     return cfg.work / f"calibration-{tag}.json"
 
 
