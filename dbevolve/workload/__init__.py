@@ -128,12 +128,24 @@ class Workload:
             if self.item_datasets:   # each item runs on its own dataset, at its own scale factor
                 t, lab = item.split("@")
                 dataset, sf = self.label_dataset[lab], float(lab[2:])
-            for i in range(n):
+            seen = set()
+            if kind == "test":   # test bindings never repeat a train or validation binding
+                for k2, n2 in (("main", self.w["instances_per_template"]), ("heldout", self.w["heldout_bindings"])):
+                    seen |= {self.mod.instantiate(t, random.Random(_seed(self.seed, "bind", t, k2, j)), sf)[1]
+                             for j in range(n2)}
+            i = draw = 0
+            while i < n:
                 # same seed for a template at every scale factor: the bindings differ only where
                 # the template's parameters scale with the data (e.g. q11's fraction)
-                rng = random.Random(_seed(self.seed, "bind", t, kind, i))
+                rng = random.Random(_seed(self.seed, "bind", t, kind, draw))
+                draw += 1
                 sql, params = self.mod.instantiate(t, rng, sf)
+                if kind == "test":
+                    if params in seen and draw < 50 * n:
+                        continue
+                    seen.add(params)
                 out.append(Instance(t, split, kind, i, sql, params, dataset, item if dataset else None))
+                i += 1
         return out
 
     def template_instances(self, split: str, scale_factor: float, heldout: bool = False) -> list[Instance]:
