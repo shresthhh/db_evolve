@@ -5,6 +5,7 @@
 # q07 and q18 (already studied at 8 threads) run last.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export PATH="$HOME/.local/bin:$PATH"   # the claude CLI (a detached shell may not have it)
 cfg=config/bespoke1t.toml
 out=results/bespoke22; mkdir -p "$out"
 templates=${TEMPLATES:-"q01 q02 q03 q04 q05 q06 q08 q09 q10 q11 q12 q13 q14 q15 q16 q17 q19 q20 q21 q22 q07 q18"}
